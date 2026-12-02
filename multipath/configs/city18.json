@@ -1,0 +1,13 @@
+{
+  "scenario": "city_18_denver",
+  "carrier_hz": 3500000000,
+  "bandwidth_hz": 102400000,
+  "n_sc": 1024,
+  "n_delay": 128,
+  "ula_shape": [64, 1],
+  "upa_shape": [8, 8],
+  "power_threshold_db": 20,
+  "max_paths": 0,
+  "task": "stage1",
+  "notes": "Documented baseline preset. CLI flags and saved run_args.json are authoritative; this file is not silently loaded."
+}

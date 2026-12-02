@@ -1,0 +1,6 @@
+# Known working versions in lwm_dmv3_env; retain the installed torch CUDA build if appropriate.
+numpy==1.23.5
+scipy==1.13.1
+torch==2.5.1
+DeepMIMOv3==0.2.9
+matplotlib>=3.5,<3.10

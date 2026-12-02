@@ -1,0 +1,2 @@
+# Install in a NEW Python 3.11 environment, not lwm_dmv3_env.
+sionna-rt==2.2.0
