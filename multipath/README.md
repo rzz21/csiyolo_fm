@@ -59,11 +59,12 @@ fine_truth每轮验证loss选best，默认每5轮及末轮完整检测（单独t
 - `mean_clean_csi_nmse`：所有预测等效径相加，与原始目标信道比较（NLOS模式为真实干净NLOS信道）。
 - `mean_full_clean_csi_nmse`：与原始完整CSI比较；NLOS模式加回oracle/estimated LOS响应，是fine_predicted的选模指标。
 - `mean_equivalent_label_csi_nmse`：预测响应与离线等效标签响应比较。
+- `mean_fitted_clean_csi_nmse` / `mean_fitted_full_clean_csi_nmse`：推理联合LS后的目标/完整CSI NMSE；原`mean_clean_csi_nmse`和`mean_full_clean_csi_nmse`仍是网络直接预测的结果。`mean_fitted_equivalent_label_csi_nmse`比较LS响应与离线标签响应，`fitted_amplitude_metrics`保存LS后幅度指标。predictions.jsonl保留`predicted_gain_real/imag`和`fitted_gain_real/imag`，NLOS合并系数另存`final_fitted_gain_real/imag`。
 - `mean_label_approximation_nmse`：离线标签响应本身相对原始目标信道的近似误差。
 - `mean_truth_region_cluster_nmse`：仅真实区域诊断，逐簇独立响应误差均值；不替代完整CSI指标。
 - `matched_normalized_complex_gain_mse`：匹配成功的等效径，复增益实虚合计平方误差，按原始CSI尺度归一化。
 
-新模式推理自动关闭最终`fit-complex-gain`；显式要求开启会提示冲突，不能用LS掩盖网络预测复增益的效果。LOS估计分支自身原有的系数拟合仍保留。新coarse独立推理只评价区域中心匹配与成员覆盖率，不输出三/六径完整重构结果，不支持中心位置的信道LS拟合。其delay/uy误差表示区域中心定位误差，不表示真实径参数误差；无幅度指标，也不输出无物理意义的功率分层或LOS路径分类。
+新模式fine推理默认开启`--fit-complex-gain`，可用`--no-fit-complex-gain`关闭。固定所有预测等效位置，在原始观测复数CSI上联合拟合增益（复用现有带微小ridge的LS），不是拟合simplify输出；NLOS模式将LOS与NLOS位置合并后在完整观测CSI上联合拟合。网络输出与LS结果分别保存，LS结果不保证二阶/一阶复矩匹配。训练标签仍严格使用矩方程，训练loss不变，训练内验证/选模仍使用网络直接预测增益。LOS估计分支自身原有的系数拟合也保留。新coarse独立推理只评价区域中心匹配与成员覆盖率，不输出三/六径完整重构结果，不支持中心位置的信道LS拟合。其delay/uy误差表示区域中心定位误差，不表示真实径参数误差；无幅度指标，也不输出无物理意义的功率分层或LOS路径分类。
 
 ### 参数及入口
 
@@ -98,7 +99,7 @@ python multipath/tools/prepare_clusters.py \
   --data-dir multipath/outputs/data/city18_random \
   --cluster-mode --cluster-target moment-equivalent --moment-order 2
 
-# 测试；配置及输入路线从运行目录读取，使用网络复增益
+# 测试；配置及输入路线从运行目录读取，同时报告网络增益与联合LS结果
 python multipath/tools/infer.py --pipeline-dir /训练时间戳目录 \
   --data-dir multipath/outputs/data/city18_random --split test \
   --conf-thres 0.3 --nms-distance 1 --fine-conf-thres 0.5 --device cuda:0
@@ -116,6 +117,20 @@ python multipath/tools/pretrain.py --pipeline all-path \
 
 模块：`equivalent/moments.py`矩空间求解与选基，`labels.py`多径标签，`models.py`复增益头/损失/解码，`evaluation.py`重构与检测指标，`config.py`参数关联；`clusters/engine_fast.py`共用训练调度。新区域头记录`coarse_target=region-center-v1`。此前新模式的代表径coarse checkpoint与新区域头不兼容，需要重训coarse；旧true-paths checkpoint不受影响。`equivalent/coarse.py`实现区域头、loss与解码。旧入口只在新模式下转发到此实现。测试`tests/test_moment_mode.py`覆盖两条路线、oracle/estimated、推理与恢复；真实小样本检查结果放在outputs/reports中，不作为检测性能实验。
 
+
+### 服务器B的tmux启动脚本
+
+`tools/scripts/pretrain_moment_server_b_gpu2.sh`在GPU2运行六径all-path方法二；`pretrain_moment_server_b_gpu3.sh`在GPU3运行六径all-path方法一。两个脚本直接启动独立tmux会话，不需外层再包tmux。默认B路径为`/data5/renzhizhen/csiyolo`，Python为`/data5/renzhizhen/envs/lwm_dmv3_env/bin/python`；可用`CSIYOLO_PYTHON`覆盖实际环境位置。需先将更新后的项目代码同步到B，不仅复制sh。
+
+```bash
+cd /data5/renzhizhen/csiyolo
+bash multipath/tools/scripts/pretrain_moment_server_b_gpu2.sh
+bash multipath/tools/scripts/pretrain_moment_server_b_gpu3.sh
+tmux attach -t moment_direct_gpu2
+# 另一会话：tmux attach -t moment_simplify_gpu3
+```
+
+配置：simplify30轮/batch32（仅方法一），coarse50轮/batch128，fine_truth50轮/batch128，fine_predicted30轮/batch128；ULA64天线、1024子载波、128时延格点、102.4MHz；全部15场景、无噪声、全路径、不允许任意路径超窗；三/六径中本脚本默认六径，NMSE选基。GPU可见性分别固定2/3，进程内均为cuda:0。临时数据默认`/data5/renzhizhen/csiyolo_tmp/multipath_pretrain`，两个运行各用独立子目录；最终结果在项目outputs/train内。脚本不自动测试，训练后另行选参和测试。脚本末尾参数可覆盖Python选项，例如`--coarse-batch-size 256 --fine-batch-size 256`，方法一还可加`--simplify-batch-size 256`（需在目标GPU验证峰值显存与速度）；环境路径通过CSIYOLO_*变量覆盖。已有同名tmux会话时不会覆盖或终止它。
 
 ## 多场景 true_grid 预训练（推荐入口）
 

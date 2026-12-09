@@ -77,16 +77,17 @@ class MomentModeTests(unittest.TestCase):
         groups=augment(make_labels(p,g,np.zeros(8,bool),self.cfg,args),p,g,self.cfg,args,'test')
         q,b=all_rays(groups,self.cfg);h=synthesize(p,g,self.cfg);scale=3.7
         meta=dict(id='test',effective_has_los=False,num_paths=8,near_pairs=1)
-        o=dict(params=p,gain=g,clean=h,full_clean=h,meta=meta,scale=scale)
+        o=dict(params=p,gain=g,clean=h,full_clean=h,observed=h,full_observed=h,meta=meta,scale=scale)
         pred=dict(params=q,confidence=np.ones(len(b)),log_amp=np.log(abs(b)/scale),gain_normalized=b/scale,cluster_ids=np.zeros(len(b),int),amplitude_available=True)
         class Data:
             role='all-path'
             def __len__(self):return 1
         with patch('multipath.clusters.engine_fast.sample',return_value=(torch.zeros(2,8,16),o,dict(groups=groups))),patch('multipath.clusters.engine_fast.predict_fine',return_value=(pred,[])):
-            report=evaluate(Data(),None,None,None,None,self.cfg,args,torch.device('cpu'),region_source='truth')
+            report=evaluate(Data(),None,None,None,None,self.cfg,args,torch.device('cpu'),fit=True,region_source='truth')
         self.assertLess(report['mean_equivalent_label_csi_nmse'],1e-12)
         self.assertAlmostEqual(report['mean_full_clean_csi_nmse'],report['mean_label_approximation_nmse'],places=12)
         self.assertLess(report['matched_normalized_complex_gain_mse'],1e-24)
+        self.assertLessEqual(report['mean_fitted_full_clean_csi_nmse'],report['mean_full_clean_csi_nmse']+1e-7)
 
     def test_end_to_end_routes_and_resume(self):
         from multipath.tools.train import parse_args
@@ -118,7 +119,7 @@ class MomentModeTests(unittest.TestCase):
                 with patch.object(sys,'argv',['infer','--pipeline-dir',str(out),'--data-dir',str(data),'--device','cpu','--conf-thres','0','--max-detections','3']):ia=infer_args()
                 test=root/(name+'_test');test.mkdir();ia.managed_run=True;ia.run_dir=str(test)
                 with contextlib.redirect_stdout(io.StringIO()):run_inference(ia)
-                m=json.loads((test/'metrics.json').read_text());self.assertEqual(m['gain_source'],'network_real_imaginary');self.assertFalse(ia.fit_complex_gain)
+                m=json.loads((test/'metrics.json').read_text());self.assertEqual(m['gain_source'],'network_real_imaginary');self.assertTrue(ia.fit_complex_gain);self.assertIsNotNone(m['mean_fitted_full_clean_csi_nmse'])
                 ia.inference_stage='coarse';ia.run_dir=str(root/(name+'_coarse_test'));Path(ia.run_dir).mkdir()
                 with contextlib.redirect_stdout(io.StringIO()):run_inference(ia)
                 cm=json.loads((Path(ia.run_dir)/'metrics.json').read_text());self.assertEqual(cm['evaluation_scope'],'cluster_regions');self.assertIsNone(cm['groups']['all']['amplitude_db_mae'])

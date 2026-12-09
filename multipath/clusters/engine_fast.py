@@ -524,9 +524,6 @@ def run_inference(args):
     else:
         ck=relocate(torch.load(args.checkpoint,map_location='cpu',weights_only=False));root=Path(ck['pipeline_dir'])
     flow=relocate(json.loads((root/'workflow.json').read_text()));saved=SimpleNamespace(**flow['args']);set_seed(saved.seed,args.threads)
-    if moment_mode(saved):
-        if getattr(args,'fit_complex_gain_explicit',False) and args.fit_complex_gain:raise ValueError('Moment mode uses network complex gains; omit --fit-complex-gain')
-        args.fit_complex_gain=False
     def path(stage):return root/flow['stages'][stage]['checkpoint']
     final_stage=flow.get('final_stage')
     selected_state=relocate(torch.load(args.checkpoint,map_location='cpu',weights_only=False)) if args.checkpoint else None
@@ -536,6 +533,9 @@ def run_inference(args):
     if selected_state and ((mode=='coarse' and selected_stage!='coarse') or (mode=='fine' and not selected_stage.startswith('fine'))):
         raise ValueError('Checkpoint stage conflicts with --inference-stage')
     args.inference_stage=mode
+    if moment_mode(saved) and mode=='coarse':
+        if getattr(args,'fit_complex_gain_explicit',False) and args.fit_complex_gain:raise ValueError('Coarse centers are regions, not equivalent rays; use fine inference for gain LS')
+        args.fit_complex_gain=False
     if mode=='coarse' and args.region_source=='truth':raise ValueError('Coarse inference predicts regions; truth-region diagnostic applies to fine only')
     if mode=='fine' and not final_stage:raise ValueError('No fine model; use --inference-stage coarse')
     if 'coarse' not in flow['stages']:raise ValueError('Pipeline does not yet contain a coarse model')

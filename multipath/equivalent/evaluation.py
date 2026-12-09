@@ -2,13 +2,14 @@
 import json
 import numpy as np
 from multipath.metrics.paths import Accumulator,match
-from multipath.data.physics import synthesize
+from multipath.data.physics import synthesize,fit_gains
 from .labels import all_rays,rays
 
 def evaluate(data,store,coarse,simplifier,fine,cfg,args,device,fit=False,stream=None,region_source='predicted'):
-    if fit:raise ValueError('Moment-equivalent evaluation uses predicted complex gains; use --no-fit-complex-gain')
     from multipath.clusters.engine_fast import sample,coarse_predict,predict_fine,fine_image,serializable
     acc=Accumulator(cfg,getattr(args,'delay_tol_ns',10.),getattr(args,'spatial_tol_bins',1.));cluster=Accumulator(cfg)
+    fitted=Accumulator(cfg,getattr(args,'delay_tol_ns',10.),getattr(args,'spatial_tol_bins',1.)) if fit else None
+    ls_errors=[];ls_full_errors=[];ls_label_errors=[]
     errors=[];full_errors=[];label_errors=[];floor=[];cluster_errors=[];complex_errors=[]
     def nmse(h,truth):
         den=float(np.sum(abs(truth.astype(complex))**2))
@@ -33,6 +34,19 @@ def evaluate(data,store,coarse,simplifier,fine,cfg,args,device,fit=False,stream=
             lp=o['los_estimate'];final_params=np.concatenate([lp['params'],final_params]);final_gain=np.r_[lp['gain'],pg]
         full_error=nmse(synthesize(final_params,final_gain,cfg),o['full_clean'])
         if full_error is not None:full_errors.append(full_error)
+        fitted_record={}
+        if fit:
+            # Joint across every predicted cluster, on the original observed CSI, never the simplify image.
+            fit_gain,info=fit_gains(o['full_observed'] if data.role=='nlos' else o['observed'],final_params,cfg)
+            offset=len(o['los_estimate']['params']) if data.role=='nlos' else 0
+            fg=fit_gain[offset:];fh=synthesize(pred['params'],fg,cfg)
+            ce=nmse(fh,o['clean']);ffe=nmse(synthesize(final_params,fit_gain,cfg),o['full_clean']);ee=nmse(fh,label)
+            if ce is not None:ls_errors.append(ce)
+            if ffe is not None:ls_full_errors.append(ffe)
+            if ee is not None:ls_label_errors.append(ee)
+            fitted.update(dict(pred,log_amp=np.log(np.maximum(abs(fg)/o['scale'],1e-30))),target)
+            fitted_record=dict(fitted_gain=fg,final_fitted_gain=fit_gain,final_params=final_params,fit_info=info,
+                fitted_clean_csi_nmse=ce,fitted_full_clean_csi_nmse=ffe,fitted_equivalent_label_csi_nmse=ee)
         # True-region diagnostic isolates each cluster, not overlapping cropped CSI.
         if region_source=='truth':
             for j,group in enumerate(t['groups']):
@@ -42,7 +56,7 @@ def evaluate(data,store,coarse,simplifier,fine,cfg,args,device,fit=False,stream=
                 if v is not None:cluster_errors.append(v)
         if stream:stream.write(json.dumps(serializable(dict(id=o['meta']['id'],meta=o['meta'],prediction=pred,predicted_gain=pg,
             truth_params=p,truth_gain=g,matched_indices=pairs,coarse_prediction=cp,patch_windows=windows,scale=o['scale'],
-            clean_csi_nmse=e,full_clean_csi_nmse=full_error,equivalent_label_csi_nmse=le,region_source=region_source)),allow_nan=False)+'\n')
+            clean_csi_nmse=e,full_clean_csi_nmse=full_error,equivalent_label_csi_nmse=le,region_source=region_source,**fitted_record)),allow_nan=False)+'\n')
     avg=lambda v:float(np.mean(v)) if v else None
     report=acc.summary()
     # Selected positions are equivalent labels, not individual physical LOS/NLOS rays.
@@ -53,4 +67,9 @@ def evaluate(data,store,coarse,simplifier,fine,cfg,args,device,fit=False,stream=
         mean_label_approximation_nmse=avg(floor),mean_truth_region_cluster_nmse=avg(cluster_errors),
         matched_normalized_complex_gain_mse=avg(complex_errors),cluster_metrics=clean_metrics(cluster.summary()) if region_source=='predicted' else None,
         all_path_metrics=None,gain_source='network_real_imaginary',notes_scope='Detection metrics match equivalent labels; full CSI NMSE compares every original input path, adding estimated/oracle LOS for NLOS mode.')
+    report.update(mean_fitted_clean_csi_nmse=avg(ls_errors),mean_fitted_full_clean_csi_nmse=avg(ls_full_errors),
+        mean_fitted_equivalent_label_csi_nmse=avg(ls_label_errors),
+        fitted_amplitude_metrics=({k:v for k,v in fitted.summary()['groups'].items() if not k.endswith(('/LOS-paths','/NLOS-paths'))} if fit else None),
+        fitted_gain_source='joint_LS_original_observed_CSI' if fit else None,
+        fit_complex_gain=fit)
     return report
