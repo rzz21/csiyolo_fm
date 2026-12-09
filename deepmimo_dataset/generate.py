@@ -1,9 +1,12 @@
 """Export static DeepMIMO v3 MAT rays and official OFDM channels as numeric NPZ shards."""
 import argparse
+import sys
 import copy
 import json
 import re
 from pathlib import Path
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+from multipath.paths import scenario_root
 from importlib.metadata import version
 
 import numpy as np
@@ -73,7 +76,7 @@ def pack(rays, rx, tx, ids, tx_power_dbm, args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--scenario-root', type=Path, default=Path('/home/zhizhen/scenarios'))
+    parser.add_argument('--scenario-root', type=Path, default=scenario_root())
     parser.add_argument('--scenario', default='city_18_denver')
     parser.add_argument('--bs', type=int, nargs='+', default=[1])
     parser.add_argument('--max-users', type=int, default=256, help='Uniformly spaced source users; 0 selects all')

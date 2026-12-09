@@ -1,5 +1,6 @@
 """On-demand CSI generation, bounded feature cache, stable paired noise and target identity."""
 from collections import Counter, OrderedDict
+from multipath.paths import relocate
 import json
 from pathlib import Path
 import numpy as np
@@ -171,6 +172,7 @@ def collate(batch):
 
 
 def dataset_from_args(args, config, split, sample_num=None, **overrides):
+    vars(args).update(relocate(vars(args)))
     kwargs = {k: getattr(args, k) for k in ['power_threshold_db', 'max_paths', 'separable_only', 'los_mode', 'noise_snr_db', 'seed']}
     kwargs.update({k:getattr(args,k,default) for k,default in [('path_sector','front'),('input_power_threshold_db','inherit'),('target_power_threshold_db','inherit')]})
     kwargs['delay_window_policy'] = getattr(args,'delay_window_policy','input')

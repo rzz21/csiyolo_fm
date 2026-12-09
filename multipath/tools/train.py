@@ -8,6 +8,7 @@ import torch
 import numpy as np
 from torch.utils.data import DataLoader
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from multipath.paths import relocate
 from multipath.common import add_data_args, config_from_args, add_output_args, run_output_dir, dump_json, set_seed, start_run_log
 from multipath.data.dataset import dataset_from_args, collate
 from multipath.models.detector import Detector
@@ -38,6 +39,8 @@ def parse_args():
     from multipath.clusters.config import add_cluster_args
     add_cluster_args(parser)
     args = parser.parse_args()
+    from multipath.equivalent.config import configure
+    configure(args,sys.argv[1:])
     if min(args.epochs, args.batch_size, args.threads, args.hidden_width, args.slots) < 1 or args.lr <= 0 or args.num_workers < 0:
         parser.error('Invalid training settings')
     args.model_role = args.model_role or ('nlos' if args.los_mode != 'direct' else 'all-path')
@@ -117,14 +120,14 @@ def run_training(args):
     vl = DataLoader(val, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, collate_fn=collate)
     model = Detector(len(cfg.grid_shape), args.hidden_width, args.slots, args.enable_amp_pred, single_scale=args.model_role == 'los').to(device)
     if args.init_checkpoint:
-        initial = torch.load(args.init_checkpoint, map_location='cpu', weights_only=False)
+        initial = relocate(torch.load(args.init_checkpoint, map_location='cpu', weights_only=False))
         if initial['channel_config'] != cfg.to_dict() or initial['data_index_sha256'] != train.manifest['index_sha256']:
             raise ValueError('Initialization checkpoint must match physical configuration and data split')
         model.load_state_dict(initial['model'])
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     start, best = 0, float('inf')
     if args.resume:
-        checkpoint = torch.load(args.resume, map_location=device, weights_only=False)
+        checkpoint = relocate(torch.load(args.resume, map_location=device, weights_only=False))
         if checkpoint['model_spec'] != model.spec or checkpoint['channel_config'] != cfg.to_dict():
             raise ValueError('Resume model or physical configuration mismatch')
         for key in ['power_threshold_db','max_paths','separable_only','los_mode','noise_snr_db','seed','model_role','los_checkpoint']:

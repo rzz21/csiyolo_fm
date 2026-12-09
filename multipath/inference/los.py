@@ -1,4 +1,5 @@
 """Frozen single-LOS estimation and response diagnostics; no train-time response loss."""
+from multipath.paths import relocate
 import numpy as np
 import torch
 from ..models.detector import Detector
@@ -18,7 +19,7 @@ def top_los(outputs, config):
 
 class LOSEstimator:
     def __init__(self, checkpoint, config, data_fingerprint, device='cpu'):
-        saved = torch.load(checkpoint, map_location='cpu', weights_only=False)
+        saved = torch.load(relocate(checkpoint), map_location='cpu', weights_only=False)
         if saved['args'].get('model_role') != 'los':
             raise ValueError('--los-checkpoint must be a LOS model')
         if saved['channel_config'] != config.to_dict() or saved['data_index_sha256'] != data_fingerprint:

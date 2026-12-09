@@ -47,6 +47,13 @@ def gram(a,b,cfg):
     return result
 
 
+def power_weighted_ray(params,gain):
+    """Arithmetic power-weighted physical coordinates; coherent gain sum, no LS."""
+    power=np.abs(gain)**2
+    if power.sum()<=0:raise ValueError('Power-weighted center requires positive total path power')
+    return np.sum(params*(power/power.sum())[:,None],axis=0),complex(np.sum(gain))
+
+
 def make_labels(params,gain,los,cfg,args):
     coord=to_grid(params,cfg);out=[]
     for ids in group_paths(params,cfg,args.cluster_delay_bins,args.cluster_spatial_bins):
@@ -74,7 +81,11 @@ def make_labels(params,gain,los,cfg,args):
                 candidate=physical(result.x)
                 if cfg.array=='ula' or np.sum(candidate[1:]**2)<=1+1e-8:options.append((fit(candidate)[1],candidate))
             q=min(options,key=lambda x:x[0])[1]
-        z,error=fit(q)
+        if args.cluster_label=='power_weighted':
+            q,z=power_weighted_ray(p,g)
+            cross=(gram(q[None],p,cfg)@g)[0]
+            error=max(float(energy+abs(z)**2*norm-2*np.real(np.conj(z)*cross)),0.)
+        else:z,error=fit(q)
         if len(ids)==1:z=g[0];error=0.
         out.append({'members':ids,'params':q.tolist(),'gain_real':float(z.real),'gain_imag':float(z.imag),
                     'center':wrap(center,cfg).tolist(),'width':(hi-lo).tolist(),'num_paths':len(ids),
@@ -84,10 +95,14 @@ def make_labels(params,gain,los,cfg,args):
 
 
 def label_spec(data,args):
-    return {'version':1,'index_sha256':data.manifest['index_sha256'],'channel_config':data.config.to_dict(),
+    from multipath.equivalent import enabled
+    extra={}
+    if enabled(args):
+        extra={k:getattr(args,k) for k in ['coarse_target','cluster_target','moment_order','moment_selection','moment_exhaustive_limit','moment_random_starts','seed']}
+    return {**extra,'version':1,'index_sha256':data.manifest['index_sha256'],'channel_config':data.config.to_dict(),
             'delay_window_policy':getattr(args,'delay_window_policy','input'),'path_sector':getattr(args,'path_sector','front'),'input_power_threshold_db':getattr(args,'input_power_threshold_db','inherit'),'target_power_threshold_db':getattr(args,'target_power_threshold_db','inherit'),
             'power_threshold_db':args.power_threshold_db,'max_paths':args.max_paths,'separable_only':args.separable_only,
-            'role':data.role,'label':args.cluster_label,'delay_bins':args.cluster_delay_bins,'spatial_bins':args.cluster_spatial_bins}
+            'role':data.role,'label':'region-center' if enabled(args) else args.cluster_label,'delay_bins':args.cluster_delay_bins,'spatial_bins':args.cluster_spatial_bins}
 
 
 class LabelStore:
@@ -112,7 +127,16 @@ class LabelStore:
         meta,p,g,los=data.view(index);uid=meta['id']
         if uid not in self.rows:
             ids=np.flatnonzero(~los) if data.role=='nlos' else np.arange(len(p))
-            record={'id':uid,'path_indices':ids.tolist(),'groups':make_labels(p[ids],g[ids],los[ids],data.config,self.args)}
+            from multipath.equivalent import enabled
+            label_args=self.args
+            if enabled(self.args):
+                from types import SimpleNamespace
+                label_args=SimpleNamespace(**(vars(self.args)|{'cluster_label':'medoid_ls'}))
+            record={'id':uid,'path_indices':ids.tolist(),'groups':make_labels(p[ids],g[ids],los[ids],data.config,label_args)}
+            from multipath.equivalent import enabled
+            if enabled(self.args):
+                from multipath.equivalent.labels import augment
+                augment(record['groups'],p[ids],g[ids],data.config,self.args,uid)
             if not self.disk:
                 with self.file.open('a') as stream:stream.write(json.dumps(record,allow_nan=False)+'\n')
             self.rows[uid]=record

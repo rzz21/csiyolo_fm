@@ -6,6 +6,7 @@ from collections import OrderedDict
 import numpy as np
 import torch
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]))
+from multipath.paths import relocate
 from multipath.common import config_from_args,run_output_dir,dump_json,set_seed,stable_seed
 from multipath.data.dataset import PathDataset
 from multipath.data.disk_cache import JsonRows
@@ -21,17 +22,17 @@ def main():
     p.add_argument('--batches',type=int,default=3);p.add_argument('--device',default='cuda:0')
     p.add_argument('--input-device',choices=['cpu','gpu'],default='cpu')
     p.add_argument('--profile-prepare',action='store_true',help='Write CPU call profile for input preparation; adds timing overhead.')
-    a=p.parse_args();root=a.run.resolve();saved=json.loads((root/'run_args.json').read_text());args=SimpleNamespace(**saved)
+    a=p.parse_args();root=a.run.resolve();saved=relocate(json.loads((root/'run_args.json').read_text()));args=SimpleNamespace(**saved)
     args.device=a.device;args.run_id=None;args.method+='_'+ 'fine_benchmark';args.batch_size=a.batch_size
     out=run_output_dir(args,'benchmark');dump_json(out/'run_args.json',dict(source_run=str(root),batch_size=a.batch_size,batches=a.batches,device=a.device,input_device=a.input_device,scope='real fine_truth regions; repeated batches measure cache-warm upper bound, not a full-epoch ETA'))
     set_seed(args.seed,args.threads);cfg=config_from_args(args);device=torch.device(a.device)
-    temporary=Path(json.loads((root/'lifecycle.json').read_text())['temporary_dir'])
+    temporary=Path(relocate(json.loads((root/'lifecycle.json').read_text()))['temporary_dir'])
     # Reuse an existing train view read-only; no million-channel view regeneration.
     candidates=sorted((temporary/'paths/views').glob('*.jsonl'),key=lambda p:p.stat().st_size,reverse=True)
     rows=JsonRows(candidates[0]);entries=JsonRows(temporary/'proposals/fine_truth_train_regions.jsonl')
     db=sqlite3.connect('file:'+str(Path(args.cluster_label_dir)/'labels.sqlite')+'?mode=ro',uri=True)
     class Store:
-        def get(self,data,i):return json.loads(db.execute('SELECT value FROM labels WHERE id=?',(data.rows[i]['id'],)).fetchone()[0])
+        def get(self,data,i):return relocate(json.loads(db.execute('SELECT value FROM labels WHERE id=?',(data.rows[i]['id'],)).fetchone()[0]))
     store=Store();order=np.random.default_rng(args.seed).choice(len(entries),min(len(entries),a.batch_size*a.batches),replace=False)
     chosen=[entries[int(i)] for i in order]
     for e in chosen:
@@ -39,7 +40,7 @@ def main():
     def dataset():
         d=PathDataset.__new__(PathDataset);d.root=temporary/'paths';d.config=cfg;d.rows=rows;d.shards=OrderedDict()
         d.mode=args.los_mode;d.role=args.model_role;d.snr=args.noise_snr_db;d.seed=args.seed;d.epoch=0;d.path_sector=args.path_sector
-        d.manifest=json.loads((d.root/'manifest.json').read_text());d.los_estimator=None
+        d.manifest=relocate(json.loads((d.root/'manifest.json').read_text()));d.los_estimator=None
         attach_estimator(d,args.los_checkpoint,device);return d
     results=[]
     if a.profile_prepare:

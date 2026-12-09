@@ -2,6 +2,7 @@
 import argparse,json,shutil,signal,subprocess,sys,tempfile,time
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]))
+from multipath.paths import scenario_root, temp_root, output_root, relocate
 from multipath.common import run_output_dir,start_run_log,dump_json
 from multipath.data.adapters.pretrain_v3 import SCENARIOS
 from multipath.data.pretrain_storage import prepare_pretrain
@@ -11,15 +12,24 @@ ROOT=Path(__file__).resolve().parents[1]
 
 def parse_args():
     p=argparse.ArgumentParser(description=__doc__)
+    from multipath.equivalent.config import add_args
+    add_args(p)
+    p.add_argument('--cluster-route',choices=['direct','simplify'],default='direct')
+    p.add_argument('--simplify-epochs',type=int,default=10)
+    p.add_argument('--simplify-batch-size',type=int,default=None)
+    p.add_argument('--slots',type=int,default=2)
+    p.add_argument('--cluster-delay-bins',type=float,default=1.)
+    p.add_argument('--cluster-spatial-bins',type=float,default=1.)
     p.add_argument('--delay-window-policy',choices=['input','target'],default='target')
+    p.add_argument('--cluster-label',choices=['strongest_ls','medoid_ls','virtual_ls','power_weighted'],default='medoid_ls')
     p.add_argument('--pipeline',choices=['all-path','estimated'],default='all-path',help='estimated trains a dataset-matched LOS detector before NLOS coarse/fine.')
     p.add_argument('--los-epochs',type=int,default=10)
     p.add_argument('--los-lr',type=float,default=.001)
     p.add_argument('--los-batch-size',type=int,default=32)
-    p.add_argument('--scenario-root',default='/home/zhizhen/scenarios')
+    p.add_argument('--scenario-root',default=str(scenario_root()))
     p.add_argument('--scenarios',nargs='+',choices=list(SCENARIOS),default=list(SCENARIOS))
-    p.add_argument('--temp-root',default='/tmp/multipath_pretrain')
-    p.add_argument('--output-dir',default=str(ROOT/'outputs'))
+    p.add_argument('--temp-root',default=str(temp_root()))
+    p.add_argument('--output-dir',default=str(output_root()))
     p.add_argument('--device',default='cuda:0')
     p.add_argument('--batch-size',type=int,default=32)
     p.add_argument('--coarse-batch-size',type=int,default=None,help='Overrides batch-size for coarse.')
@@ -34,7 +44,7 @@ def parse_args():
     p.add_argument('--fine-width',type=int,default=32)
     p.add_argument('--fine-conf-thres',type=float,default=.5)
     p.add_argument('--val-sample-num',type=int,default=-1,help='-1: full validation set every epoch and coarse sweep.')
-    p.add_argument('--stop-after',choices=['coarse','fine_truth','fine_predicted'],default='fine_predicted')
+    p.add_argument('--stop-after',choices=['simplify','coarse','fine_truth','fine_predicted'],default='fine_predicted')
     p.add_argument('--prepare-only',action='store_true',help='Write persistent counts/IDs, then remove temporary data without training.')
     p.add_argument('--test-after',action='store_true',help='Fixed-threshold full-CSI LS test after training; not a test sweep.')
     p.add_argument('--input-device',choices=['cpu','gpu'],default='cpu',help='Fine train/validation-loss input synthesis backend.')
@@ -50,6 +60,9 @@ def parse_args():
     p.add_argument('--seed',type=int,default=42)
     p.add_argument('--shard-size',type=int,default=512)
     a=p.parse_args()
+    from multipath.equivalent.config import configure as configure_moment
+    configure_moment(a,sys.argv[1:])
+    if a.simplify_epochs<1 or a.slots<1 or (a.simplify_batch_size is not None and a.simplify_batch_size<1):p.error("Invalid simplify/slots settings")
     if a.resume_run and a.evaluate_run:p.error('Choose resume-run or evaluate-run')
     if a.gpu_input_batch_size<1 or a.los_prepare_batch_size<1 or a.fine_truth_eval_every<1 or a.fine_padding_ratio<1 or a.fine_padded_cells<1 or a.fine_sample_cache<0 or a.progress_batches<0:p.error('Invalid fine acceleration settings')
     if min(a.los_epochs,a.los_batch_size,a.batch_size,a.threads,a.coarse_epochs,a.fine_truth_epochs,a.fine_predicted_epochs,a.fine_max_paths,a.shard_size)<=0:p.error('Counts must be positive')
@@ -68,15 +81,29 @@ def configure(a):
     finally:sys.argv=argv
     for k in ['device','batch_size','threads','lr','fine_max_paths','fine_width','fine_conf_thres','val_sample_num','stop_after','seed','output_dir']:setattr(b,k,getattr(a,k))
     b.delay_window_policy=getattr(a,'delay_window_policy','target')
-    b.cluster_label='medoid_ls';b.disk_cache=True;b.managed_run=True;b.lr_schedule=a.lr_schedule
+    from multipath.equivalent.config import KEYS,configure as configure_moment
+    for k in KEYS:
+        if hasattr(a,k):setattr(b,k,getattr(a,k))
+    for k in ['cluster_route','slots','cluster_delay_bins','cluster_spatial_bins']:
+        if hasattr(a,k):setattr(b,k,getattr(a,k))
+    b.moment_configured=getattr(a,'moment_configured',False)
+    configure_moment(b)
+    b.cluster_label=getattr(a,'cluster_label','medoid_ls');b.disk_cache=True;b.managed_run=True;b.lr_schedule=a.lr_schedule
     b.stage_batch_sizes=dict(coarse=getattr(a,'coarse_batch_size',None) or a.batch_size, fine_truth=getattr(a,'fine_batch_size',None) or a.batch_size, fine_predicted=getattr(a,'fine_batch_size',None) or a.batch_size)
     b.stage_epochs=dict(coarse=a.coarse_epochs,fine_truth=a.fine_truth_epochs,fine_predicted=a.fine_predicted_epochs)
+    if b.cluster_route=='simplify':
+        b.stage_epochs['simplify']=getattr(a,'simplify_epochs',10)
+        b.stage_batch_sizes['simplify']=getattr(a,'simplify_batch_size',None) or a.batch_size
     b.scene_tag='deepmimov3_true_grid15' if len(a.scenarios)==15 else 'deepmimov3_subset'
     estimated=getattr(a,'pipeline','all-path')=='estimated'
     b.model_role='nlos' if estimated else 'all-path'
     b.los_mode='estimated' if estimated else 'direct'
     b.los_source='estimated' if estimated else None
     b.method='cluster_param_estimated_medoid_pretrain' if estimated else 'cluster_param_allpath_medoid_pretrain'
+    if b.cluster_label!='medoid_ls':b.method=b.method.replace('medoid',b.cluster_label)
+    if b.cluster_route=='simplify':b.method=b.method.replace('cluster_param','cluster_simplify')
+    from multipath.equivalent import enabled
+    if enabled(b):b.method=f'cluster_{b.cluster_route}_{a.pipeline}_moment{b.moment_order}_{b.moment_selection}_regions'
     b.run_id=None
     for k in ['input_device','gpu_input_batch_size','los_prepare_batch_size','fine_truth_eval_every','fine_padding_ratio','fine_padded_cells','fine_sample_cache','progress_batches']:
         setattr(b,k,getattr(a,k,{'input_device':'cpu','gpu_input_batch_size':32,'los_prepare_batch_size':128,'fine_truth_eval_every':5,'fine_padding_ratio':2.,'fine_padded_cells':262144,'fine_sample_cache':128,'progress_batches':200}[k]))
@@ -109,10 +136,13 @@ def main():
         return run_existing(a.resume_run, overrides={k:getattr(a,k) for k in ['input_device','gpu_input_batch_size','los_prepare_batch_size','fine_truth_eval_every','fine_padding_ratio','fine_padded_cells','fine_sample_cache','progress_batches']} | ({'fine_batch_size':a.fine_batch_size} if a.fine_batch_size else {}))
     if a.evaluate_run:
         existing=a.evaluate_run.resolve()
-        original=json.loads((existing/'launch_args.json').read_text())
+        original=relocate(json.loads((existing/'launch_args.json').read_text()))
         for k in ['scenario_root','scenarios','seed','shard_size']:setattr(a,k,original[k])
         a.pipeline=original.get('pipeline','all-path')
         a.delay_window_policy=original.get('delay_window_policy','input')
+        from multipath.equivalent.config import KEYS
+        for k in KEYS+['cluster_route','fine_max_paths','moment_configured']:
+            if k in original:setattr(a,k,original[k])
     b=configure(a)
     if existing:
         b.method+='_evaluation'
@@ -123,7 +153,7 @@ def main():
     temporary=Path(tempfile.mkdtemp(prefix=b.run_id+'_',dir=tmpbase))
     b.data_dir=str(temporary/'paths');b.proposal_dir=str(temporary/'proposals');b.run_dir=str(out)
     b.bandwidth_hz=102400000.;b.n_delay=128
-    a.bandwidth_hz=b.bandwidth_hz;a.n_delay=b.n_delay;a.target_power_threshold_db=20.
+    a.bandwidth_hz=b.bandwidth_hz;a.n_delay=b.n_delay;a.target_power_threshold_db=b.target_power_threshold_db;a.delay_window_policy=b.delay_window_policy
     status={'temporary_dir':str(temporary),'status':'running','cleanup_complete':False}
     dump_json(out/'lifecycle.json',status)
     print(f'Temporary data: {temporary}; free={shutil.disk_usage(temporary).free/2**30:.1f} GiB',flush=True)
@@ -151,7 +181,7 @@ def main():
             pipeline=existing or out
             from multipath.tools.infer import parse_args as infer_args
             from multipath.clusters.engine_fast import run_inference
-            saved=json.loads((pipeline/'workflow.json').read_text())['args']
+            saved=relocate(json.loads((pipeline/'workflow.json').read_text()))['args']
             argv=sys.argv
             sys.argv=['infer.py','--pipeline-dir',str(pipeline),'--data-dir',b.data_dir,'--split','test',
                 '--device',a.device,'--threads',str(a.threads),'--conf-thres',str(saved['coarse_conf_thres']),

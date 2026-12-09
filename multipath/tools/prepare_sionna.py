@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]))
+from multipath.paths import scenario_root, temp_root, output_root, relocate
 
 
 def parse_args():
@@ -12,7 +13,7 @@ def parse_args():
     parser.add_argument('--check-env',action='store_true',help='Check packages/backend without generating data.')
     parser.add_argument('--backend',choices=['auto','cpu','cuda'],default='auto',help='Use CUDA_VISIBLE_DEVICES to select GPU.')
     parser.add_argument('--scene',choices=['munich','etoile','florence','san_francisco'],default='munich')
-    parser.add_argument('--scenario-root',default='/home/zhizhen/scenarios',help='Built-in geometry copied to ROOT/sionna/SCENE.')
+    parser.add_argument('--scenario-root',default=str(scenario_root()),help='Built-in geometry copied to ROOT/sionna/SCENE.')
     parser.add_argument('--frequency-hz',type=float,default=28e9)
     parser.add_argument('--tx-position',type=float,nargs=3,default=[8.5,21.,27.],help='Munich tutorial BS; change when selecting another city.')
     parser.add_argument('--bs-yaw-deg',type=float,default=0.,help='Local +x boresight azimuth; AoD stored in this frame.')

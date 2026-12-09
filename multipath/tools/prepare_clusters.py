@@ -14,7 +14,10 @@ def parse_args():
     p=argparse.ArgumentParser(description=__doc__);add_data_args(p);add_cluster_args(p)
     p.add_argument('--model-role',choices=['all-path','nlos'],default=None)
     p.add_argument('--split',choices=['all','train','val','test'],default='all')
-    a=p.parse_args();a.model_role=a.model_role or ('all-path' if a.los_mode=='direct' else 'nlos');validate(a)
+    a=p.parse_args()
+    from multipath.equivalent.config import configure
+    configure(a,sys.argv[1:])
+    a.model_role=a.model_role or ('all-path' if a.los_mode=='direct' else 'nlos');validate(a)
     return a
 
 
@@ -22,8 +25,11 @@ def main():
     args=parse_args();data=dataset_from_args(args,config_from_args(args),args.split);store=LabelStore(data,args);hist=Counter();errors=[];absolute=0.;energy=0.
     for i in range(len(data)):
         for g in store.get(data,i)['groups']:
-            hist[g['num_paths']]+=1;absolute+=g['equivalent_error'];energy+=g['energy']
-            if g['equivalent_nmse'] is not None:errors.append(g['equivalent_nmse'])
+            from multipath.equivalent import enabled
+            hist[g['num_paths']]+=1;energy+=g['energy']
+            e=g['equivalent']['nmse'] if enabled(args) else g['equivalent_nmse']
+            absolute+=(e*g['energy'] if enabled(args) else g['equivalent_error'])
+            if e is not None:errors.append(e)
     import numpy as np
     report={'channels':len(data),'split':args.split,'group_size_histogram':dict(hist),'group_nmse_quantiles':np.quantile(errors,[0,.5,.9,1]).tolist() if errors else [],
             'sum_group_error_over_sum_group_energy':absolute/energy if energy else None,

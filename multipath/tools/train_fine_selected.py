@@ -3,6 +3,7 @@ import argparse,csv,json,sys,subprocess
 from pathlib import Path
 from types import SimpleNamespace
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]))
+from multipath.paths import relocate
 from multipath.clusters.engine import run_training
 ROOT=Path(__file__).resolve().parents[1]
 p=argparse.ArgumentParser(description=__doc__)
@@ -21,7 +22,7 @@ for scene in (['deepmimov3_city18','sionna_munich'] if a.scene=='all' else [a.sc
  for training in sorted(set(r['training_dir'] for r in rows)):
   if Path(training).parts[-3]!='ula':continue
   r=max((r for r in rows if r['training_dir']==training),key=lambda r:float(r['f1']))
-  root=Path(training);saved=json.loads((root/'workflow.json').read_text())['args']
+  root=Path(training);saved=relocate(json.loads((root/'workflow.json').read_text()))['args']
   saved.update(cluster_stage='all',stop_after='fine_predicted',coarse_checkpoint=str(root/'coarse'/(r['checkpoint']+'.pt')),
     simplify_checkpoint=str(root/'simplify/best.pt') if saved['cluster_route']=='simplify' else '',
     coarse_conf_thres=float(r['threshold']),coarse_nms_distance=float(r['nms']),epochs=a.epochs,batch_size=a.batch_size,

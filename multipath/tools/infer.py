@@ -8,6 +8,7 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from multipath.paths import relocate
 from multipath.common import add_output_args, run_output_dir, dump_json, set_seed, optional_float, start_run_log
 from multipath.data.physics import ChannelConfig, fit_gains, synthesize
 from multipath.data.dataset import dataset_from_args, collate
@@ -46,6 +47,7 @@ def parse_args():
     parser.add_argument('--los-mode', choices=['direct','oracle'], default=None, help='Override only for explicitly cross-distribution diagnostics.')
     parser.add_argument('--noise-snr-db', type=str, default='checkpoint', help='checkpoint, none, or a numeric SNR.')
     args = parser.parse_args()
+    args.fit_complex_gain_explicit = any(v in sys.argv[1:] for v in ["--fit-complex-gain","--no-fit-complex-gain"])
     if not args.checkpoint and not args.pipeline_dir:
         parser.error("Provide --checkpoint or --pipeline-dir")
     if args.fine_conf_thres is not None and not 0 <= args.fine_conf_thres <= 1:
@@ -59,7 +61,7 @@ def main():
     args = parse_args()
     cluster = bool(args.pipeline_dir)
     if args.checkpoint:
-        cluster = cluster or torch.load(args.checkpoint, map_location='cpu', weights_only=False).get('cluster_mode', False)
+        cluster = cluster or relocate(torch.load(args.checkpoint, map_location='cpu', weights_only=False)).get('cluster_mode', False)
     if args.cluster_mode is False and cluster:
         raise ValueError('Cluster checkpoint requires cluster inference')
     if cluster or args.cluster_mode:
@@ -68,7 +70,7 @@ def main():
     if args.inference_stage != 'auto':
         raise ValueError('--inference-stage applies to cluster models only')
     device = torch.device(('cuda' if torch.cuda.is_available() else 'cpu') if args.device == 'auto' else args.device)
-    ckpt = torch.load(args.checkpoint, map_location='cpu', weights_only=False)
+    ckpt = relocate(torch.load(args.checkpoint, map_location='cpu', weights_only=False))
     saved = SimpleNamespace(**ckpt['args']); set_seed(saved.seed, args.threads)
     if args.data_dir:
         saved.data_dir = args.data_dir

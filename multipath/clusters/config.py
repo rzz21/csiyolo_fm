@@ -1,7 +1,9 @@
 """CLI shared by the cluster preparation and training entrypoints."""
 def add_cluster_args(p):
+    from multipath.equivalent.config import add_args
+    add_args(p)
     p.add_argument('--cluster-mode', action='store_true', help='Enable cluster pipeline; default retains the original detector.')
-    p.add_argument('--cluster-label', choices=['strongest_ls','medoid_ls','virtual_ls'], default='medoid_ls')
+    p.add_argument('--cluster-label', choices=['strongest_ls','medoid_ls','virtual_ls','power_weighted'], default='medoid_ls')
     p.add_argument('--cluster-delay-bins', type=float, default=1.)
     p.add_argument('--cluster-spatial-bins', type=float, default=1.)
     p.add_argument('--cluster-label-dir', default='', help='Prepared labels; default dataset/clusters/array/config hash.')
@@ -23,6 +25,8 @@ def add_cluster_args(p):
 
 
 def validate(args):
+    from multipath.equivalent.config import configure
+    configure(args)
     if min(args.cluster_delay_bins,args.cluster_spatial_bins)<=0:
         raise ValueError('Cluster span thresholds must be positive')
     if min(args.patch_context_bins,args.region_jitter_bins)<0 or args.fine_max_paths<1 or args.fine_width<4 or args.fine_width%4:

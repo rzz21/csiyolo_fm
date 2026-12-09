@@ -1,4 +1,5 @@
 """Train one pipeline directory; infer clusters and local paths using original CSI."""
+from multipath.paths import relocate
 import json
 import shutil
 import time
@@ -9,12 +10,14 @@ import torch
 from torch.nn import functional as F
 from multipath.common import config_from_args,run_output_dir,start_run_log,dump_json,set_seed,method_name,stable_seed
 from multipath.data.dataset import dataset_from_args
-from multipath.data.physics import ChannelConfig,to_grid,synthesize,angle_delay,fit_gains
+from multipath.data.physics import ChannelConfig,to_grid,from_grid,synthesize,angle_delay,fit_gains
 from multipath.inference.los import attach_estimator
 from multipath.metrics.paths import Accumulator,match
 from collections import Counter
 from multipath.metrics.weak_paths import classify_weak
 from .config import validate
+from multipath.equivalent import enabled as moment_mode
+from multipath.equivalent.config import check_checkpoint
 from .labels import LabelStore,signed_delta
 from .models import Simplifier,CoarseDetector,FineDetector,coarse_loss,fine_loss,decode_coarse
 from .patches import crop,local_target,fine_decode
@@ -27,16 +30,23 @@ def device_for(name):return torch.device(('cuda' if torch.cuda.is_available() el
 def create_model(stage,args,cfg):
     dim=len(cfg.grid_shape)
     if stage=='simplify':return Simplifier(dim,args.hidden_width)
-    if stage=='coarse':return CoarseDetector(dim,args.hidden_width,args.slots,args.cluster_route=='simplify')
-    model=FineDetector(dim,args.fine_width,args.fine_max_paths)
+    if stage=='coarse' and moment_mode(args):
+        from multipath.equivalent.coarse import RegionDetector
+        return RegionDetector(dim,args.hidden_width,args.slots)
+    if stage=='coarse':return CoarseDetector(dim,args.hidden_width,args.slots,args.cluster_route=='simplify' and not moment_mode(args))
+    cls=FineDetector
+    if moment_mode(args):
+        from multipath.equivalent.models import FineDetector as cls
+    model=cls(dim,args.fine_width,args.fine_max_paths)
     model.padding_ratio=getattr(args,'fine_padding_ratio',2.)
     model.padded_cells=getattr(args,'fine_padded_cells',262144)
     return model
 
 
 def load_model(path,device):
-    state=torch.load(path,map_location='cpu',weights_only=False)
+    state=relocate(torch.load(path,map_location='cpu',weights_only=False))
     args=SimpleNamespace(**state['args']);cfg=ChannelConfig(**state['channel_config'])
+    if moment_mode(args) and getattr(args,'coarse_target',None)!='region-center-v1':raise ValueError('Previous moment coarse uses representative rays; retrain the new region-center pipeline')
     model=create_model(state['stage'],args,cfg).to(device);model.load_state_dict(state['model']);model.eval()
     return model,state
 
@@ -62,6 +72,8 @@ def sample_target(data,store,i,o):
     target={'params':p,'gain':gain,'coord':coord,'log_amp':np.log(np.maximum(abs(gain)/o['scale'],1e-30)),
             'region_offset':signed_delta(center,coord,cfg.grid_shape),'width':np.array([g['width'] for g in groups]).reshape(-1,dim),
             'los':np.array([any(g['member_los']) for g in groups]),'meta':o['meta'],'groups':groups,'scale':o['scale']}
+    if moment_mode(getattr(store,'args',None)):
+        target.update(params=from_grid(center,cfg),coord=center,gain=np.ones(len(groups),complex),log_amp=np.zeros(len(groups)),region_offset=np.zeros_like(center))
     return target
 
 
@@ -72,15 +84,24 @@ def sample(data,store,i):
     return cache.get(key,lambda:sample_uncached(data,store,i))
 
 
-def coarse_input(image,simplifier):
+def coarse_input(image,simplifier,args=None):
     if simplifier is None:return image
     with torch.no_grad():simplified=simplifier(image)
-    return torch.cat([image,simplified],1)
+    return simplified if args is not None and moment_mode(args) else torch.cat([image,simplified],1)
+
+
+def fine_image(image,simplifier,args):
+    if moment_mode(args) and simplifier is not None:
+        with torch.no_grad():return simplifier(image[None])[0]
+    return image
 
 
 def coarse_predict(model,simplifier,image,cfg,args):
+    decoder=decode_coarse
+    if moment_mode(args):
+        from multipath.equivalent.coarse import decode as decoder
     with torch.no_grad():
-        return decode_coarse(model(coarse_input(image,simplifier)),cfg,args.coarse_conf_thres,args.coarse_nms_distance,args.coarse_max_detections)
+        return decoder(model(coarse_input(image,simplifier,args)),cfg,args.coarse_conf_thres,args.coarse_nms_distance,args.coarse_max_detections)
 
 
 def spacing(cfg,device):
@@ -101,18 +122,25 @@ def predict_fine(model,image,regions,cfg,args):
     for region in regions:
         patch,coord,window=crop(image,region,cfg,args.patch_context_bins)
         patches.append(patch);coords.append(coord);windows.append(window)
+    decoder=fine_decode
+    if moment_mode(args):
+        from multipath.equivalent.models import decode as decoder
     batch_size=getattr(args,'fine_infer_batch_size',64)
     for offset in range(0,len(patches),batch_size):
         with torch.no_grad():outputs=model(patches[offset:offset+batch_size],coords[offset:offset+batch_size],spacing(cfg,image.device))
-        predictions.extend(fine_decode(v,w,cfg,args.fine_conf_thres) for v,w in zip(outputs,windows[offset:offset+batch_size]))
+        predictions.extend(decoder(v,w,cfg,args.fine_conf_thres) for v,w in zip(outputs,windows[offset:offset+batch_size]))
     result=empty_prediction(cfg)
+    if moment_mode(args):result['gain_normalized']=np.empty(0,complex)
     if predictions:
-        for k in ['params','confidence','log_amp']:result[k]=np.concatenate([p[k] for p in predictions])
+        for k in (['params','confidence','log_amp','gain_normalized'] if moment_mode(args) else ['params','confidence','log_amp']):result[k]=np.concatenate([p[k] for p in predictions])
     result['cluster_ids']=np.concatenate([np.full(len(p['params']),i,dtype=int) for i,p in enumerate(predictions)]) if predictions else np.empty(0,int)
     return result,windows
 
 
 def evaluate(data,store,coarse,simplifier,fine,cfg,args,device,fit=False,stream=None,region_source='predicted'):
+    if moment_mode(args):
+        from multipath.equivalent.evaluation import evaluate as moment_evaluate
+        return moment_evaluate(data,store,coarse,simplifier,fine,cfg,args,device,fit,stream,region_source)
     delay_tol=getattr(args,'delay_tol_ns',10.);space_tol=getattr(args,'spatial_tol_bins',1.)
     primary=Accumulator(cfg,delay_tol,space_tol);full=Accumulator(cfg,delay_tol,space_tol) if data.role=='nlos' else None;cluster_metric=Accumulator(cfg,delay_tol,space_tol)
     fitted_metric=Accumulator(cfg,delay_tol,space_tol) if fit else None
@@ -188,6 +216,7 @@ def serializable(x):
 
 
 def evaluate_coarse(data,store,model,simplifier,cfg,args,device,stream=None,fit=False):
+    if moment_mode(args) and fit:raise ValueError('Region centers are not rays; coarse gain fitting is unavailable')
     delay_tol=getattr(args,'delay_tol_ns',10.);space_tol=getattr(args,'spatial_tol_bins',1.)
     acc=Accumulator(cfg,delay_tol,space_tol);hits=matched_members=all_members=0
     proposals=duplicates=background=0;original_errors=[];equivalent_errors=[]
@@ -212,6 +241,9 @@ def evaluate_coarse(data,store,model,simplifier,cfg,args,device,stream=None,fit=
                     'truth_gain_imag':t['gain'].imag,'truth_los':t['los'],'matched_indices':pairs,
                     'groups':t['groups'],'member_truth_params':o['params'],'member_truth_los':o['los'],
                     'scale':o['scale'],'patch_windows':windows}
+            if moment_mode(args):
+                record['evaluation_scope']='cluster_regions'
+                for key in ['truth_gain_real','truth_gain_imag','truth_los']:record.pop(key,None)
             if fit:
                 gain,info=fit_gains(o['observed'],pred['params'],cfg)
                 recon=synthesize(pred['params'],gain,cfg).astype(complex)
@@ -235,6 +267,10 @@ def evaluate_coarse(data,store,model,simplifier,cfg,args,device,stream=None,fit=
                   mean_equivalent_csi_nmse=float(np.mean(equivalent_errors)) if equivalent_errors else None,
                   gain_fit_target='Observed full/direct CSI or observed NLOS residual, not the equivalent label.',
                   notes_scope='P/R/F1 compare equivalent groups, NOT individual original rays. NLOS mode excludes the separately estimated LOS.')
+    if moment_mode(args):
+        from multipath.equivalent.coarse import clean_metrics
+        clean_metrics(report)
+        report['gain_fit_target']=None
     return report
 
 
@@ -260,7 +296,7 @@ def prepare_entries(data,store,source,coarse,simplifier,cfg,args,device,path):
                 pairs=match(proposal['params'],t['params'],cfg);mapping={int(pr):int(gt) for pr,gt in pairs};stats['coarse_missed_groups']+=len(groups)-len(pairs)
             for j,region in enumerate(proposal['regions']):
                 group=mapping.get(j)
-                if group is not None and groups[group]['num_paths']>args.fine_max_paths:stats['excluded_oversize_groups']+=1;continue
+                if group is not None and (groups[group]['equivalent']['rank'] if moment_mode(args) else groups[group]['num_paths'])>args.fine_max_paths:stats['excluded_oversize_groups']+=1;continue
                 if group is None:stats['background_regions']+=1
                 entry={'index':i,'id':data.rows[i]['id'],'group':group,'region':{'center':region['center'],'width':region['width']}}
                 
@@ -288,30 +324,35 @@ def run_training(args, stage_callback=None):
     for data in [train,val]:prepare_los_table(data,args.los_checkpoint,getattr(args,'los_prepare_batch_size',128))
     if not len(train) or not len(val):raise ValueError('Empty train/val split')
     store=LabelStore(train,args)
+    if moment_mode(args):print('Moment data view: '+json.dumps({'train':dict(train.counts),'val':dict(val.counts)}),flush=True)
     cluster_counts=Counter()
     for data in [train,val]:
         for i in range(len(data)):
             record=store.get(data,i)
-            for group in record['groups']:cluster_counts[group['num_paths']]+=1
+            for group in record['groups']:cluster_counts[group['equivalent']['rank'] if moment_mode(args) else group['num_paths']]+=1
             if getattr(args,'disk_cache',False) and (i+1)%10000==0:print(f'Prepared cluster labels: {i+1}/{len(data)}',flush=True)
 
     if getattr(args,'disk_cache',False):store.rows.flush()
     args.cluster_label_dir=str(store.path.resolve());args.method=args.method or f'cluster_{"simplify" if args.cluster_route=="simplify" else "param"}_{method_name(args)}'
+    if moment_mode(args) and 'moment' not in args.method:args.method+=f'_moment{args.moment_order}_{args.moment_selection}'
     out=Path(args.run_dir) if getattr(args,'managed_run',False) else run_output_dir(args,'train')
     if not getattr(args,'managed_run',False):start_run_log(out)
     dump_json(out/'run_args.json',vars(args))
     dump_json(out/'cluster_size_counts.json',dict(cluster_counts))
+    if moment_mode(args):dump_json(out/'data_view_counts.json',{'train':dict(train.counts),'val':dict(val.counts)})
     if any(k>args.fine_max_paths for k in cluster_counts):print(f'Clusters exceeding fine capacity {args.fine_max_paths}: {sum(v for k,v in cluster_counts.items() if k>args.fine_max_paths)}; fine region preparation excludes these groups',flush=True)
     resuming=getattr(args,'resume_run',False)
     flow={'cluster_mode':True,'route':args.cluster_route,'args':vars(args),'stages':{},'label_dir':str(store.path.resolve()),'data_index_sha256':train.manifest['index_sha256']}
     if resuming and (out/'workflow.json').exists():
-        flow=json.loads((out/'workflow.json').read_text());flow['args']=vars(args)
+        flow=relocate(json.loads((out/'workflow.json').read_text()));flow['args']=vars(args)
     def saveflow():dump_json(out/'workflow.json',flow)
     def import_stage(path,name):
         dest=out/name;dest.mkdir(exist_ok=True);shutil.copy2(path,dest/'best.pt')
-        state=torch.load(path,map_location='cpu',weights_only=False)
+        state=relocate(torch.load(path,map_location='cpu',weights_only=False))
+        check_checkpoint(state,args)
         if state['channel_config']!=cfg.to_dict() or state['data_index_sha256']!=train.manifest['index_sha256']:raise ValueError('Imported stage must match channel and dataset')
         for key in ['cluster_route','cluster_label','cluster_delay_bins','cluster_spatial_bins','power_threshold_db','model_role','los_mode']:
+            if key=='cluster_label' and moment_mode(args):continue
             if state['args'][key]!=getattr(args,key):raise ValueError(f'Imported stage differs: {key}')
         for key,default in [('delay_window_policy','input'),('path_sector','front'),('input_power_threshold_db','inherit'),('target_power_threshold_db','inherit')]:
             if state['args'].get(key,default)!=getattr(args,key,default):raise ValueError(f'Imported stage differs: {key}')
@@ -332,12 +373,14 @@ def run_training(args, stage_callback=None):
         stage_dir=out/stage;stage_dir.mkdir(exist_ok=resuming);dump_json(stage_dir/'run_args.json',dict(vars(args),stage=stage))
         model=create_model(stage,args,cfg).to(device)
         if stage=='fine_predicted' and fine is not None:model.load_state_dict(fine.state_dict())
-        elif args.init_checkpoint and stage.startswith('fine'):model.load_state_dict(torch.load(args.init_checkpoint,map_location='cpu',weights_only=False)['model'])
+        elif args.init_checkpoint and stage.startswith('fine'):
+            init=relocate(torch.load(args.init_checkpoint,map_location='cpu',weights_only=False));check_checkpoint(init,args);model.load_state_dict(init['model'])
         optimizer=torch.optim.AdamW(model.parameters(),lr=args.lr,weight_decay=args.weight_decay)
-        start=0;best=-float('inf') if stage=='fine_predicted' else float('inf')
+        start=0;best=-float('inf') if stage=='fine_predicted' and not moment_mode(args) else float('inf')
         if args.resume:
             if len(stages)!=1 and not resuming:raise ValueError('Resume one explicit cluster stage at a time')
-            ck=torch.load(args.resume,map_location=device,weights_only=False)
+            ck=relocate(torch.load(args.resume,map_location=device,weights_only=False))
+            check_checkpoint(ck,args)
             if ck['stage']!=stage or ck['channel_config']!=cfg.to_dict() or ck['data_index_sha256']!=train.manifest['index_sha256']:raise ValueError('Resume stage/config/data mismatch')
             model.load_state_dict(ck['model']);optimizer.load_state_dict(ck['optimizer']);start=ck['epoch']+1;best=ck['best_score']
             if start>=args.epochs and not resuming:raise ValueError('--epochs must exceed completed resume epoch')
@@ -360,7 +403,7 @@ def run_training(args, stage_callback=None):
                 entries[split],entry_stats[split]=prepare_entries(data,store,stage.split('_',1)[1],coarse,simplifier,cfg,args,device,proposal_root/f'{stage}_{split}_regions.jsonl')
             dump_json(stage_dir/'region_summary.json',entry_stats)
             if not entries['train'] or not entries['val']:raise ValueError('No fine regions: lower coarse threshold or inspect fine-max-paths and group labels')
-        flow['stages'][stage]={'status':'running','selection':'validation full-pipeline F1' if stage=='fine_predicted' else 'validation loss'};saveflow()
+        flow['stages'][stage]={'status':'running','selection':('validation full-CSI NMSE' if moment_mode(args) else 'validation full-pipeline F1') if stage=='fine_predicted' else 'validation loss'};saveflow()
         with (stage_dir/'history.jsonl').open('a' if resuming else 'w') as history,(stage_dir/'run.log').open('a' if resuming else 'w') as logfile:
             for epoch in range(start,args.epochs):
                 before=time.time();train.epoch=epoch;metrics={}
@@ -380,25 +423,46 @@ def run_training(args, stage_callback=None):
                                 if getattr(args,'input_device','cpu')=='gpu':
                                     from .gpu_input import samples as gpu_prepare
                                     gpu_samples=gpu_prepare(data,store,[entries[split][idx]['index'] for idx in batch],cfg,device,getattr(args,'gpu_input_batch_size',32))
+                                prepared_images={}
                                 for idx in batch:
                                     entry=entries[split][idx];image,o,t=gpu_samples[entry['index']] if gpu_samples is not None else sample(data,store,entry['index']);image=image.to(device)
+                                    if moment_mode(args) and simplifier is not None:
+                                        if entry['index'] not in prepared_images:prepared_images[entry['index']]=fine_image(image,simplifier,args)
+                                        image=prepared_images[entry['index']]
                                     rng=np.random.default_rng(stable_seed(entry['id']+str(entry['group']),args.seed+epoch*1000003))
                                     jitter=args.region_jitter_bins if training and stage=='fine_truth' else 0
                                     patch,coord,window=crop(image,entry['region'],cfg,args.patch_context_bins,jitter,rng)
                                     members=t['groups'][entry['group']]['members'] if entry['group'] is not None else []
                                     pp=to_grid(o['params'],cfg)[members];aa=np.log(np.maximum(abs(o['gain'][members])/o['scale'],1e-30))
-                                    target,hits=local_target(pp,aa,window,cfg);coverage_hits+=hits;coverage_total+=len(members)
+                                    if moment_mode(args):
+                                        from multipath.equivalent.models import target as moment_target
+                                        group=t['groups'][entry['group']] if entry['group'] is not None else None
+                                        target,hits,count=moment_target(group,o['scale'],window,cfg);coverage_total+=count
+                                    else:
+                                        target,hits=local_target(pp,aa,window,cfg);coverage_total+=len(members)
+                                    coverage_hits+=hits
                                     patches.append(patch);coordinates.append(coord);targets.append(target);patch_count+=1;patch_cells+=int(np.prod(patch.shape[1:]))
                                 prepare_seconds+=time.time()-batch_started;compute_started=time.time()
-                                loss,values=fine_loss(model(patches,coordinates,spacing(cfg,device)),targets)
+                                if moment_mode(args):
+                                    from multipath.equivalent.models import fine_loss as moment_loss
+                                    loss,values=moment_loss(model(patches,coordinates,spacing(cfg,device)),targets,args.fine_complex_gain_loss_weight)
+                                else:loss,values=fine_loss(model(patches,coordinates,spacing(cfg,device)),targets)
                             else:
                                 samples=[sample(data,store,int(i)) for i in batch];image=torch.stack([s[0] for s in samples]).to(device)
                                 if stage=='simplify':
                                     targets=[]
                                     for _,o,t in samples:
-                                        ad=angle_delay(synthesize(t['params'],t['gain'],cfg)/o['scale'],cfg);targets.append(np.stack([ad.real,ad.imag]))
+                                        qp,qg=t['params'],t['gain']
+                                        if moment_mode(args):
+                                            from multipath.equivalent.labels import all_rays
+                                            qp,qg=all_rays(t['groups'],cfg)
+                                        ad=angle_delay(synthesize(qp,qg,cfg)/o['scale'],cfg);targets.append(np.stack([ad.real,ad.imag]))
                                     target=torch.as_tensor(np.stack(targets),dtype=torch.float32,device=device);loss=F.mse_loss(model(image),target);values={'loss':float(loss.detach()),'mse':float(loss.detach())}
-                                else:loss,values=coarse_loss(model(coarse_input(image,simplifier)),[s[2] for s in samples],cfg,args.region_loss_weight)
+                                else:
+                                    objective=coarse_loss
+                                    if moment_mode(args):
+                                        from multipath.equivalent.coarse import loss as objective
+                                    loss,values=objective(model(coarse_input(image,simplifier,args)),[s[2] for s in samples],cfg,args.region_loss_weight)
                             if not torch.isfinite(loss):raise RuntimeError(f'Nonfinite {stage} loss')
                             if training:
                                 optimizer.zero_grad(set_to_none=True);loss.backward();torch.nn.utils.clip_grad_norm_(model.parameters(),10);optimizer.step()
@@ -423,10 +487,14 @@ def run_training(args, stage_callback=None):
                     truth_report['epoch']=epoch
                     dump_json(stage_dir/'val_metrics_last.json',truth_report)
                     metrics['val']['truth_region_f1']=truth_report['groups']['all']['f1']
+                    if moment_mode(args):metrics['val']['full_csi_nmse']=truth_report['mean_full_clean_csi_nmse']
                 if stage=='fine_predicted':
                     model.eval();report=evaluate(val,store,coarse,simplifier,model,cfg,args,device)
                     dump_json(stage_dir/'val_metrics_last.json',report);score=(report.get('all_path_metrics') or report)['groups']['all']['f1'] or 0.
-                    metrics['val']['pipeline_f1']=score;improved=score>best
+                    metrics['val']['pipeline_f1']=score
+                    if moment_mode(args):
+                        score=report['mean_full_clean_csi_nmse'];metrics['val']['full_csi_nmse']=score;improved=score<best
+                    else:improved=score>best
                 else:score=metrics['val']['loss'];improved=score<best
                 if improved:best=score
                 if getattr(args,'lr_schedule','constant')=='cosine':
@@ -454,11 +522,14 @@ def run_inference(args):
     device=device_for(args.device)
     if args.pipeline_dir:root=Path(args.pipeline_dir).resolve()
     else:
-        ck=torch.load(args.checkpoint,map_location='cpu',weights_only=False);root=Path(ck['pipeline_dir'])
-    flow=json.loads((root/'workflow.json').read_text());saved=SimpleNamespace(**flow['args']);set_seed(saved.seed,args.threads)
+        ck=relocate(torch.load(args.checkpoint,map_location='cpu',weights_only=False));root=Path(ck['pipeline_dir'])
+    flow=relocate(json.loads((root/'workflow.json').read_text()));saved=SimpleNamespace(**flow['args']);set_seed(saved.seed,args.threads)
+    if moment_mode(saved):
+        if getattr(args,'fit_complex_gain_explicit',False) and args.fit_complex_gain:raise ValueError('Moment mode uses network complex gains; omit --fit-complex-gain')
+        args.fit_complex_gain=False
     def path(stage):return root/flow['stages'][stage]['checkpoint']
     final_stage=flow.get('final_stage')
-    selected_state=torch.load(args.checkpoint,map_location='cpu',weights_only=False) if args.checkpoint else None
+    selected_state=relocate(torch.load(args.checkpoint,map_location='cpu',weights_only=False)) if args.checkpoint else None
     selected_stage=selected_state['stage'] if selected_state else (final_stage or 'coarse')
     mode=args.inference_stage
     if mode=='auto':mode='fine' if selected_stage.startswith('fine') else 'coarse'

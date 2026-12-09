@@ -9,6 +9,114 @@
 3. 训练、验证选参和测试入口。
 4. 参数参考与输出文件。
 
+
+## 跨服务器路径配置
+
+环境变量 `CSIYOLO_BASE_DIR` 默认为 `/home/zhizhen`。仓库内路径原本就按`__file__`或shell脚本位置定位；新机器只需保留目录结构并设置：
+
+```bash
+export CSIYOLO_BASE_DIR=/data5/renzhizhen
+cd "$CSIYOLO_BASE_DIR/csiyolo"
+# 使用该服务器已安装的Python环境；无需修改系统HOME变量。
+```
+
+默认场景目录变为`$CSIYOLO_BASE_DIR/scenarios`，输出仍在当前仓库的`multipath/outputs`。可选覆盖：`CSIYOLO_SCENARIO_ROOT`、`CSIYOLO_OUTPUT_ROOT`（通用训练/准备入口输出根）、`CSIYOLO_TEMP_ROOT`（默认仍/tmp/multipath_pretrain）。显式命令行目录优先于默认值。历史批处理脚本中相对仓库的outputs路径保持原布局，不要只改输出根却不迁移其依赖数据。
+
+路径函数集中在`multipath/paths.py`。主要训练/推理/恢复入口读取旧JSON/checkpoint配置时，将`/home/zhizhen/…`映射到新BASE_DIR；仅在内存中映射，不批量改写历史文件。设置TEMP_ROOT时也映射旧/tmp/multipath_pretrain前缀。运行时仍需实际复制所需数据和权重，环境变量不会下载/搬运文件；随意自定义的其他绝对前缀需显式参数覆盖。旧的结果文档内绝对链接、第三方论文代码配置及一次性历史绘图/汇总脚本不自动全盘重写。
+
+路径接入文件：`common.py`、`data/dataset.py`、`inference/los.py`、`resume.py`/`resume_legacy.py`、`clusters/engine.py`/`engine_fast.py`；tools中的`prepare.py`、`prepare_sionna.py`、`pretrain.py`/`pretrain_legacy.py`、`train.py`、`infer.py`、`train_fine_selected.py`、`benchmark_fine.py`，以及`deepmimo_dataset/generate.py`。新增测试为`tests/test_paths.py`；标签方法新增测试为`tests/test_power_weighted.py`。
+
+## 三径 / 六径矩匹配等效模式
+
+通过 `--cluster-mode --cluster-target moment-equivalent` 开启；默认 `--cluster-target true-paths` 保持旧模式。新模式目前仅支持 **ULA二维时延–空间坐标**，不将三维UPA强行套入三/六矩模型。训练与推理仍从`tools/train.py`、`tools/infer.py`进入；15场景统一调度使用`tools/pretrain.py`。
+
+### 数据、标签与网络路线
+
+新模式保留全部已存储有效路径：`path-sector=all`、输入和目标功率阈值均为`none`、`delay-window-policy=input`。任一路径超出时延输入窗就排除整个信道，弱径也计入；不删除后向径。显式传入冲突的数据选项会报错。新的多场景生成在划分前筛选；读取已有数据时保留原split，仅过滤不合格信道，不重新划分。训练输出`data_view_counts.json`记录视图筛选数量，多场景输出另有`data/data_summary.json`记录源数据筛选。仅能处理数据文件中已保存的路径。
+
+复用原complete-link簇定义。新模式coarse直接检测**簇包围区域中心**，空间轴先周期展开再取范围中点；不再检测一径代表。`--cluster-label`仅影响旧模式，在新模式不参与监督、选模或标签缓存区分。新标签存为每簇的`equivalent`字段，包含选中真实路径位置、矩匹配复增益、数值秩、标签NMSE和条件数。fine容量按等效径数判断：原簇十条、二十条径不再因为真实径数大于6而排除。阶数1的矩为[1,x,y]，阶数2为[1,x,y,x²,xy,y²]；位于周期边界的空间坐标按原区域定义展开。复增益只解矩方程，禁止用信道LS替换标签增益。选择策略和随机种子进入缓存标识。
+
+| 路线 | coarse输入 | fine输入 | simplify监督 |
+|---|---|---|---|
+| 旧模式direct | 原始AD两通道 | 原始AD裁patch | 无 |
+| 旧模式simplify | 原始AD＋预测简化AD，四通道 | 原始AD裁patch | 每簇一径合成AD |
+| 新模式direct | 原始AD两通道 | 原始AD裁patch | 无 |
+| 新模式simplify | **仅预测等效AD两通道** | **预测等效AD裁patch** | 每簇最多三/六径合成AD |
+
+AD两通道始终是实部、虚部。输入与标签使用原始完整CSI的同一RMS尺度，预测simplify输出不重新归一化。NLOS路线的原始输入指oracle/estimated LOS消除残差；标签来自真实NLOS路径，不将LOS估计误差当成目标径。all-path包含真实LOS与NLOS一起分簇。
+
+阶段顺序：可选LOS → 可选simplify → coarse → coarse选参（多场景入口）→ fine_truth → fine_predicted。训练coarse/fine时冻结simplify；fine输入始终是网络实际预测的等效AD，不用理想等效AD代替。fine_truth只用真实区域，fine_predicted用coarse预测区域，整数扰动、上下文、背景区域及一对一匹配机制沿用现有实现。
+
+新模式coarse每尺度每格`slots=2`个候选，每个只预测区域中心格内偏移、置信度、区域宽度；ULA每候选5个输出，旧模式8个输出。格子分配依据区域中心；解码为全局中心坐标后直接裁patch，不再输出代表径幅度或中心相对代表径偏移。不是每格输出三/六条等效径。NMS仍在中心的原生格点距离上操作。fine输出每个候选的`tau,uy,confidence,gain_real,gain_imag`，实虚部不做tanh限制；位置仍按窗口归一化并tanh。实际秩小于3/6时，其余query监督为无目标。
+
+### Loss、选模与指标
+
+simplify仍用实虚张量MSE；新coarse使用原focal置信度损失、5倍区域中心格内位置MSE，以及region-loss-weight倍区域宽度SmoothL1；删除代表径幅度和额外中心偏移损失。旧coarse损失保持不变。新fine使用位置代价的匈牙利匹配，所有query计算置信度BCE；仅匹配query计算位置MSE和归一化复增益实虚部SmoothL1：`BCE + 5*position + fine-complex-gain-loss-weight*complex_gain`，初始复增益权重0.2。没有额外响应loss，也没有网络复矩头。训练标签满足矩匹配，网络预测不保证严格矩匹配。
+
+fine_truth每轮验证loss选best，默认每5轮及末轮完整检测（单独train.py的新模式也使用此节奏）；fine_predicted每轮完整验证，**按完整原始CSI平均NMSE最小选best**，旧模式仍按F1最大选best。历史保存`pipeline_f1`及`full_csi_nmse`，不会把等效标签F1解释为真实径恢复率。
+
+- `groups`：相对等效路径标签的匹配指标。信道LOS/NLOS分组沿用真实信道属性，但不将选中等效位置的LOS属性当成物理LOS路径分类。
+- `mean_clean_csi_nmse`：所有预测等效径相加，与原始目标信道比较（NLOS模式为真实干净NLOS信道）。
+- `mean_full_clean_csi_nmse`：与原始完整CSI比较；NLOS模式加回oracle/estimated LOS响应，是fine_predicted的选模指标。
+- `mean_equivalent_label_csi_nmse`：预测响应与离线等效标签响应比较。
+- `mean_label_approximation_nmse`：离线标签响应本身相对原始目标信道的近似误差。
+- `mean_truth_region_cluster_nmse`：仅真实区域诊断，逐簇独立响应误差均值；不替代完整CSI指标。
+- `matched_normalized_complex_gain_mse`：匹配成功的等效径，复增益实虚合计平方误差，按原始CSI尺度归一化。
+
+新模式推理自动关闭最终`fit-complex-gain`；显式要求开启会提示冲突，不能用LS掩盖网络预测复增益的效果。LOS估计分支自身原有的系数拟合仍保留。新coarse独立推理只评价区域中心匹配与成员覆盖率，不输出三/六径完整重构结果，不支持中心位置的信道LS拟合。其delay/uy误差表示区域中心定位误差，不表示真实径参数误差；无幅度指标，也不输出无物理意义的功率分层或LOS路径分类。
+
+### 参数及入口
+
+| 参数 | 默认 | 生效条件 |
+|---|---|---|
+| `--cluster-target true-paths/moment-equivalent` | true-paths | cluster-mode；统一切换标签、输入路线和fine输出 |
+| `--moment-order 1/2` | 2 | 新模式；最多3/6条 |
+| `--moment-selection qr/max-volume/nmse` | nmse | 新模式标签生成 |
+| `--moment-exhaustive-limit` | 2000 | nmse：候选组合数不超过阈值则穷举 |
+| `--moment-random-starts` | 5 | nmse：超过阈值时随机起点数，另有QR/Max-volume起点 |
+| `--fine-complex-gain-loss-weight` | 0.2 | 新fine训练 |
+| `--fine-max-paths` | 新模式自动3/6 | 显式设置可以更大，不能小于阶数需要的容量；旧入口默认值不变 |
+| `--cluster-route direct/simplify` | direct | 两模式；现在pretrain.py也暴露 |
+| `--simplify-epochs` | 10 | pretrain.py＋simplify路线 |
+| `--simplify-batch-size` | 跟随batch-size | pretrain.py＋simplify路线 |
+| `--slots` | 2 | coarse；pretrain.py也暴露 |
+| `--cluster-delay-bins` / `--cluster-spatial-bins` | 1 / 1 | 原分簇阈值，pretrain.py也暴露 |
+
+`train.py --epochs/--batch-size`用于其所运行阶段；pretrain.py保留各阶段epochs、batch-size。`--stop-after simplify/coarse/fine_truth/fine_predicted`支持按阶段停止，simplify停止仅适用于simplify路线。已有`--cluster-stage`、`--region-source`、`--simplify-checkpoint`、`--coarse-checkpoint`、`--init-checkpoint`支持独立阶段训练。新模式由checkpoint自动恢复，不能用旧幅度头初始化新复增益头。
+
+```bash
+# 小数据：六径等效，方法一，全流程（轮数仅为使用示例）
+python multipath/tools/train.py \
+  --data-dir multipath/outputs/data/city18_random \
+  --cluster-mode --cluster-target moment-equivalent \
+  --moment-order 2 --moment-selection nmse --cluster-route simplify \
+  --model-role all-path --epochs 30 --batch-size 32 --device cuda:0
+
+# 方法二：将上面的 --cluster-route 改为 direct；三径：--moment-order 1。
+# 先准备标签（可省略，训练时自动准备）：
+python multipath/tools/prepare_clusters.py \
+  --data-dir multipath/outputs/data/city18_random \
+  --cluster-mode --cluster-target moment-equivalent --moment-order 2
+
+# 测试；配置及输入路线从运行目录读取，使用网络复增益
+python multipath/tools/infer.py --pipeline-dir /训练时间戳目录 \
+  --data-dir multipath/outputs/data/city18_random --split test \
+  --conf-thres 0.3 --nms-distance 1 --fine-conf-thres 0.5 --device cuda:0
+
+# 15场景：方法一、三径，顶层一次性调度；这里不自动启动
+python multipath/tools/pretrain.py --pipeline all-path \
+  --cluster-target moment-equivalent --moment-order 1 --cluster-route simplify \
+  --simplify-epochs 30 --coarse-epochs 50 --fine-truth-epochs 30 --fine-predicted-epochs 30 \
+  --simplify-batch-size 32 --coarse-batch-size 128 --fine-batch-size 128 --input-device gpu
+```
+
+`--pipeline estimated`继续先训练同数据集LOS网络，然后估计消除并训练NLOS流程；单独train.py使用原有`--model-role nlos --los-source oracle/estimated --los-checkpoint ...`。
+
+输出仍为`outputs/train/<场景>/<阵列>/<方法>/<时间戳>/`，方法名带`moment1/2`和选基方法；所有阶段共用该运行目录。标签缓存仍按配置哈希区分，pretrain的原始路径、标签与区域缓存仍位于其临时目录，并沿用原清理/恢复规则。单独train的标签缓存保存在数据目录下，可通过`--cluster-label-dir`指定。`--resume-run`继续用于原目录原计划恢复，不在此次变更中增加训练轮数覆盖。
+
+模块：`equivalent/moments.py`矩空间求解与选基，`labels.py`多径标签，`models.py`复增益头/损失/解码，`evaluation.py`重构与检测指标，`config.py`参数关联；`clusters/engine_fast.py`共用训练调度。新区域头记录`coarse_target=region-center-v1`。此前新模式的代表径coarse checkpoint与新区域头不兼容，需要重训coarse；旧true-paths checkpoint不受影响。`equivalent/coarse.py`实现区域头、loss与解码。旧入口只在新模式下转发到此实现。测试`tests/test_moment_mode.py`覆盖两条路线、oracle/estimated、推理与恢复；真实小样本检查结果放在outputs/reports中，不作为检测性能实验。
+
+
 ## 多场景 true_grid 预训练（推荐入口）
 
 ### Fine批处理与短基准测试
@@ -279,12 +387,52 @@ ANALYSIS.md与generation_stats.json包含：采样/排屋顶/空信道/仅后向
 | `strongest_ls` | 簇内最强真实径的位置 | 固定位置，对该簇复响应做单径LS |
 | `medoid_ls`（默认） | 到其他成员归一化欧氏距离之和最小的真实径 | 同上；位置不移动 |
 | `virtual_ls` | 在簇范围外扩0.5格内连续优化，UPA约束有效方向圆盘 | 解析单径LS；比较多个初值，保留不劣于medoid的解 |
+| `power_weighted` | 按各成员 `abs(gain)**2` 加权的原始时延与空间频率算术均值 | `sum(gain)` 相干求和，绝不进行LS |
 
 相同位置两径的等效系数是复数相加，不是功率相加。单径组直接保留原始位置和增益。
 每组保存成员索引、等效参数/复增益、周期展开后的区域中心/跨度、成员数量、单径响应近似误差。
-各簇独立拟合后相加生成简化信道；不额外做跨簇联合标签拟合。
+各簇独立生成等效径后相加得到简化信道；不额外做跨簇联合标签拟合。前三种方法拟合复增益，新方法仅相干求和。
 LS采用可分离响应内积，不分配巨大“所有天线×子载波×搜索点”矩阵。
 原始复数CSI和简化CSI仍按需合成，不保存全量稠密张量。
+
+
+### 功率加权簇中心径：`power_weighted`
+
+每个簇仍输出K=1条等效径；不改变原有complete-link簇划分，不把fine的`fine-max-paths`改成1。输入为 `params[:,0]=tau`（秒）、`params[:,1]=uy`，以及复数 `gain=beta`；UPA扩展为对uy/uz分别加权。底层raw的第0列为相位（度）、第1列时延（秒）、第2列接收功率dBm、第5/6列为BS端AoD方位/天顶角。`parameters()`取 `uy=sin(theta)*sin(phi)`，`gains()`取 `sqrt(10**((received_power_dbm-tx_power_dbm)/10))*exp(j*phase_deg*pi/180)`。沿用原时延参考和相位，不增加中心频率相位或相对时延处理。
+
+`power_weighted_ray()`计算 `w=abs(gain)**2/sum(abs(gain)**2)`、`q=sum(w[:,None]*params)`、`z=sum(gain)`。与原steering一致：`H[y,k]=sum(beta/sqrt(K)*exp(+j*pi*y*uy)*exp(-j*2*pi*k*B/K*tau))`。没有幅度求和、功率开方，也没有固定中心后的LS二次拟合。全零功率簇的中心无定义，明确报错。
+
+空间中心严格使用物理uy算术均值，不使用AoA平均、圆周平均或周期展开均值；例如uy=+0.99/-0.99等权中心为0。原分组仍使用周期距离，因此边界簇可能近似很差；比较报告单列跨周期边界簇数。真实簇的区域center/width仍按原规则保存，与等效径的位置不是同一概念。单径原样保留；相消使z=0时保留零复增益，已有网络log幅度接口仍按原规则使用数值下限。
+
+误差沿用Gram响应内积：`E + |z|^2*Nant - 2*Re(conj(z)*A(q)^H*Hcluster)`，NMSE除以原簇相干响应能量E。`gain_real/gain_imag`、`params`、`equivalent_error/equivalent_nmse`等字段保持不变；标签缓存哈希含label选项，与旧标签独立。
+
+在仓库根目录运行（City18示例）：
+
+```bash
+python multipath/tools/prepare_clusters.py \
+  --data-dir multipath/outputs/data/city18_random \
+  --array ula --bs-shape 64 1 --n-sc 1024 --n-delay 128 --bandwidth-hz 102400000 \
+  --cluster-label power_weighted --model-role all-path --split all
+
+python multipath/tools/train.py \
+  --data-dir multipath/outputs/data/city18_random --scene-tag deepmimov3_city18 \
+  --array ula --bs-shape 64 1 --n-sc 1024 --n-delay 128 --bandwidth-hz 102400000 \
+  --cluster-mode --cluster-route direct --cluster-label power_weighted \
+  --model-role all-path --cluster-stage all --stop-after coarse \
+  --epochs 50 --batch-size 128 --device cuda:0
+
+python multipath/tools/compare_cluster_labels.py \
+  --data-dir multipath/outputs/data/city18_random --scene-tag deepmimov3_city18 \
+  --array ula --bs-shape 64 1 --n-sc 1024 --n-delay 128 --bandwidth-hz 102400000 \
+  --split test
+```
+
+比较工具在完全相同的真实簇上调用现有三种基线和新方法，不训练网络；保存groups.jsonl、metrics.json、run_args.json、run.log和README，目录遵循 `outputs/test/场景/阵列/cluster_label_comparison/时间戳/`。默认前向+20dB目标、全test样本；重构参考是这些目标路径，不是未筛选原始全信道。NMSE越小越好，分别报告全部簇、多径簇和包含簇间交叉项的完整目标信道。Sionna复现只需将data-dir换成`multipath/outputs/data/sionna_munich/paths/20261028_154849`，scene-tag换成`sionna_munich`。本次结果见各场景下cluster_label_comparison的报告，不代表新方法训练后的F1。
+
+多场景入口也支持 `pretrain.py --cluster-label power_weighted`，默认仍为medoid_ls；新标签使用独立method目录。恢复旧运行沿用旧标签，不通过resume切换监督定义。原36配置批处理sh保留旧三方法循环，不自动扩大实验范围。
+
+粗网络不直接预测复数beta：输出位置、置信度、`log(abs(beta)/scale)`，没有相位头。可选 `--fit-complex-gain` 在预测位置固定后联合拟合复数系数，幅度和相位都可能改变，不受网络幅度软约束；关闭时只有网络幅度。此前讨论的“固定网络幅度只求相位”和“幅度软约束拟合”尚无实现。simplify网络的两通道输出是整张复数角时延图，不是逐径复增益头。已运行true_grid15 coarse为method2/direct route + medoid_ls，监督幅度来自真实medoid位置的单簇LS系数；coarse训练验证与阈值扫描默认不做最终复系数拟合。estimated的LOS消除则单独使用单径LS，不能与最终拟合混淆。
+
 
 标签保存于：
 
@@ -335,7 +483,7 @@ simplify（仅方法一）
 `--epochs`是每个阶段的轮数：方法一100轮意味着4个阶段各100轮，方法二为3个阶段各100轮。
 粗网络及简化网络在细分阶段固定；初版不做全流程端到端训练。
 
-粗网络沿用多尺度卷积编码器，每格slot预测存在性、代表径位置/幅度、区域中心相对代表径的偏移和各轴跨度。
+旧模式（`--cluster-target true-paths`）粗网络沿用多尺度卷积编码器，每格slot预测存在性、代表径位置/幅度、区域中心相对代表径的偏移和各轴跨度。新等效模式使用前述区域中心头，不输出幅度与额外中心偏移。
 代表径与区域中心不是同一个量。粗损失为Focal BCE + 5×位置MSE + 0.2×幅度SmoothL1 + region-weight×区域SmoothL1。
 简化网络损失为实/虚两通道MSE，原输入与目标共用完整无噪信道RMS；仅评价保留的角时延窗口。
 

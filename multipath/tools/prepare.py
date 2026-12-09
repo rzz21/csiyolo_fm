@@ -4,13 +4,14 @@ import math
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from multipath.paths import scenario_root, temp_root, output_root, relocate
 from multipath.common import ROOT, dump_json, add_output_args, run_output_dir, start_run_log
 from multipath.data.storage import prepare
 
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--scenario-root', type=str, default='/home/zhizhen/scenarios')
+    parser.add_argument('--scenario-root', type=str, default=str(scenario_root()))
     parser.add_argument('--scenario', type=str, nargs='+', default=['city_18_denver'])
     parser.add_argument('--bs', type=int, nargs='+', default=[1, 2, 3])
     parser.add_argument('--path-sector', choices=['front','all'], default='front')

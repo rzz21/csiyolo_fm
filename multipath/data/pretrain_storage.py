@@ -29,7 +29,7 @@ def prepare_pretrain(args, output, artifacts):
                 if not len(raw):c['empty_channels']+=1;continue
                 c['nonempty_channels']+=1;c['raw_paths']+=len(raw)
                 if not np.isfinite(raw[:,:8]).all() or np.any(raw[:,1]<0):raise ValueError(f'Invalid rays: {item["id"]}')
-                target=raw[:,2]>=raw[:,2].max()-args.target_power_threshold_db
+                target=np.ones(len(raw),bool) if args.target_power_threshold_db is None else raw[:,2]>=raw[:,2].max()-args.target_power_threshold_db
                 outside=raw[:,1]*args.bandwidth_hz>=args.n_delay
                 policy=getattr(args,'delay_window_policy','target')
                 if np.any(outside if policy=='input' else outside & target):c['excluded_delay_window']+=1;continue
@@ -37,7 +37,7 @@ def prepare_pretrain(args, output, artifacts):
                 c['retained_weak_outside_channels']+=int(np.any(outside & ~target))
                 c['retained_alias_period_paths']+=int(np.sum(raw[:,1]>=1024/args.bandwidth_hz))
                 c['effective_channels']+=1;c['retained_input_paths']+=len(raw)
-                c['target_paths']+=int((raw[:,2]>=raw[:,2].max()-args.target_power_threshold_db).sum())
+                c['target_paths']+=int(target.sum())
                 chunk.append(item)
                 if len(chunk)>=args.shard_size:flush()
             counts[scenario]=dict(c);all_counts.update(c);print(json.dumps(dict(scenario=scenario,**c)),flush=True)

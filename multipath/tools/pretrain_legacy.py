@@ -2,6 +2,7 @@
 import argparse,json,shutil,signal,subprocess,sys,tempfile,time
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]))
+from multipath.paths import scenario_root, temp_root, output_root, relocate
 from multipath.common import run_output_dir,start_run_log,dump_json
 from multipath.data.adapters.pretrain_v3 import SCENARIOS
 from multipath.data.pretrain_storage import prepare_pretrain
@@ -16,10 +17,10 @@ def parse_args():
     p.add_argument('--los-epochs',type=int,default=10)
     p.add_argument('--los-lr',type=float,default=.001)
     p.add_argument('--los-batch-size',type=int,default=32)
-    p.add_argument('--scenario-root',default='/home/zhizhen/scenarios')
+    p.add_argument('--scenario-root',default=str(scenario_root()))
     p.add_argument('--scenarios',nargs='+',choices=list(SCENARIOS),default=list(SCENARIOS))
-    p.add_argument('--temp-root',default='/tmp/multipath_pretrain')
-    p.add_argument('--output-dir',default=str(ROOT/'outputs'))
+    p.add_argument('--temp-root',default=str(temp_root()))
+    p.add_argument('--output-dir',default=str(output_root()))
     p.add_argument('--device',default='cuda:0')
     p.add_argument('--batch-size',type=int,default=32)
     p.add_argument('--coarse-batch-size',type=int,default=None,help='Overrides batch-size for coarse.')
@@ -97,7 +98,7 @@ def main():
         return run_existing(a.resume_run)
     if a.evaluate_run:
         existing=a.evaluate_run.resolve()
-        original=json.loads((existing/'launch_args.json').read_text())
+        original=relocate(json.loads((existing/'launch_args.json').read_text()))
         for k in ['scenario_root','scenarios','seed','shard_size']:setattr(a,k,original[k])
         a.pipeline=original.get('pipeline','all-path')
         a.delay_window_policy=original.get('delay_window_policy','input')
@@ -139,7 +140,7 @@ def main():
             pipeline=existing or out
             from multipath.tools.infer import parse_args as infer_args
             from multipath.clusters.engine import run_inference
-            saved=json.loads((pipeline/'workflow.json').read_text())['args']
+            saved=relocate(json.loads((pipeline/'workflow.json').read_text()))['args']
             argv=sys.argv
             sys.argv=['infer.py','--pipeline-dir',str(pipeline),'--data-dir',b.data_dir,'--split','test',
                 '--device',a.device,'--threads',str(a.threads),'--conf-thres',str(saved['coarse_conf_thres']),

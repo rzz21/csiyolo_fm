@@ -1,4 +1,5 @@
 """Shared CLI conventions, reproducibility and strict JSON output."""
+from .paths import output_root, relocate
 import argparse
 import hashlib
 import json
@@ -38,7 +39,7 @@ def set_seed(seed, threads=2):
 
 
 def add_output_args(parser, include_method=True):
-    parser.add_argument('--output-dir', type=str, default=str(ROOT/'outputs'), help='Root: CATEGORY/SCENE/ARRAY/METHOD/TIMESTAMP.')
+    parser.add_argument('--output-dir', type=str, default=str(output_root()), help='Root: CATEGORY/SCENE/ARRAY/METHOD/TIMESTAMP.')
     parser.add_argument('--scene-tag', type=str, default=None, help='Dataset name; inferred from its manifest, e.g. deepmimov3_city18.')
     if include_method:
         parser.add_argument('--method', type=str, default=None, help='Method folder; inferred as direct/los/oracle/cancel unless specified.')
@@ -122,7 +123,7 @@ def start_run_log(path):
 
 
 def add_data_args(parser):
-    parser.add_argument('--data-dir', type=str, default=str(ROOT / 'outputs/data/city18_spatial'), help='Prepared path-shard directory.')
+    parser.add_argument('--data-dir', type=str, default=str(output_root() / 'data/city18_spatial'), help='Prepared path-shard directory.')
     parser.add_argument('--array', type=str, default='ula', choices=['ula', 'upa'])
     parser.add_argument('--bs-shape', type=int, nargs=2, default=None, help='Horizontal y, vertical z element counts; defaults ULA 64 1 / UPA 8 8.')
     parser.add_argument('--bandwidth-hz', type=float, default=102.4e6)

@@ -1,4 +1,5 @@
 """Train one pipeline directory; infer clusters and local paths using original CSI."""
+from multipath.paths import relocate
 import json
 import shutil
 import time
@@ -31,7 +32,10 @@ def create_model(stage,args,cfg):
 
 
 def load_model(path,device):
-    state=torch.load(path,map_location='cpu',weights_only=False)
+    state=relocate(torch.load(path,map_location="cpu",weights_only=False))
+    if state["args"].get("cluster_target")=="moment-equivalent":
+        from .engine_fast import load_model as load_equivalent
+        return load_equivalent(path,device)
     args=SimpleNamespace(**state['args']);cfg=ChannelConfig(**state['channel_config'])
     model=create_model(state['stage'],args,cfg).to(device);model.load_state_dict(state['model']);model.eval()
     return model,state
@@ -251,6 +255,10 @@ def prepare_entries(data,store,source,coarse,simplifier,cfg,args,device,path):
 
 
 def run_training(args, stage_callback=None):
+    from multipath.equivalent import enabled
+    if enabled(args):
+        from .engine_fast import run_training as run_equivalent
+        return run_equivalent(args, stage_callback)
     validate(args);stages=training_stages(args);set_seed(args.seed,args.threads)
     if args.model_role=='los':raise ValueError('Keep the existing LOS detector; cluster mode applies to direct/NLOS models')
     if args.num_workers:raise ValueError('Cluster pipeline currently uses --num-workers 0')
@@ -281,11 +289,11 @@ def run_training(args, stage_callback=None):
     resuming=getattr(args,'resume_run',False)
     flow={'cluster_mode':True,'route':args.cluster_route,'args':vars(args),'stages':{},'label_dir':str(store.path.resolve()),'data_index_sha256':train.manifest['index_sha256']}
     if resuming and (out/'workflow.json').exists():
-        flow=json.loads((out/'workflow.json').read_text());flow['args']=vars(args)
+        flow=relocate(json.loads((out/'workflow.json').read_text()));flow['args']=vars(args)
     def saveflow():dump_json(out/'workflow.json',flow)
     def import_stage(path,name):
         dest=out/name;dest.mkdir(exist_ok=True);shutil.copy2(path,dest/'best.pt')
-        state=torch.load(path,map_location='cpu',weights_only=False)
+        state=relocate(torch.load(path,map_location='cpu',weights_only=False))
         if state['channel_config']!=cfg.to_dict() or state['data_index_sha256']!=train.manifest['index_sha256']:raise ValueError('Imported stage must match channel and dataset')
         for key in ['cluster_route','cluster_label','cluster_delay_bins','cluster_spatial_bins','power_threshold_db','model_role','los_mode']:
             if state['args'][key]!=getattr(args,key):raise ValueError(f'Imported stage differs: {key}')
@@ -308,12 +316,12 @@ def run_training(args, stage_callback=None):
         stage_dir=out/stage;stage_dir.mkdir(exist_ok=resuming);dump_json(stage_dir/'run_args.json',dict(vars(args),stage=stage))
         model=create_model(stage,args,cfg).to(device)
         if stage=='fine_predicted' and fine is not None:model.load_state_dict(fine.state_dict())
-        elif args.init_checkpoint and stage.startswith('fine'):model.load_state_dict(torch.load(args.init_checkpoint,map_location='cpu',weights_only=False)['model'])
+        elif args.init_checkpoint and stage.startswith('fine'):model.load_state_dict(relocate(torch.load(args.init_checkpoint,map_location='cpu',weights_only=False))['model'])
         optimizer=torch.optim.AdamW(model.parameters(),lr=args.lr,weight_decay=args.weight_decay)
         start=0;best=-float('inf') if stage=='fine_predicted' else float('inf')
         if args.resume:
             if len(stages)!=1 and not resuming:raise ValueError('Resume one explicit cluster stage at a time')
-            ck=torch.load(args.resume,map_location=device,weights_only=False)
+            ck=relocate(torch.load(args.resume,map_location=device,weights_only=False))
             if ck['stage']!=stage or ck['channel_config']!=cfg.to_dict() or ck['data_index_sha256']!=train.manifest['index_sha256']:raise ValueError('Resume stage/config/data mismatch')
             model.load_state_dict(ck['model']);optimizer.load_state_dict(ck['optimizer']);start=ck['epoch']+1;best=ck['best_score']
             if start>=args.epochs and not resuming:raise ValueError('--epochs must exceed completed resume epoch')
@@ -408,14 +416,18 @@ def run_training(args, stage_callback=None):
 
 
 def run_inference(args):
+    from multipath.equivalent.routing import is_equivalent_inference
+    if is_equivalent_inference(args):
+        from .engine_fast import run_inference as infer_equivalent
+        return infer_equivalent(args)
     device=device_for(args.device)
     if args.pipeline_dir:root=Path(args.pipeline_dir).resolve()
     else:
-        ck=torch.load(args.checkpoint,map_location='cpu',weights_only=False);root=Path(ck['pipeline_dir'])
-    flow=json.loads((root/'workflow.json').read_text());saved=SimpleNamespace(**flow['args']);set_seed(saved.seed,args.threads)
+        ck=relocate(torch.load(args.checkpoint,map_location='cpu',weights_only=False));root=Path(ck['pipeline_dir'])
+    flow=relocate(json.loads((root/'workflow.json').read_text()));saved=SimpleNamespace(**flow['args']);set_seed(saved.seed,args.threads)
     def path(stage):return root/flow['stages'][stage]['checkpoint']
     final_stage=flow.get('final_stage')
-    selected_state=torch.load(args.checkpoint,map_location='cpu',weights_only=False) if args.checkpoint else None
+    selected_state=relocate(torch.load(args.checkpoint,map_location='cpu',weights_only=False)) if args.checkpoint else None
     selected_stage=selected_state['stage'] if selected_state else (final_stage or 'coarse')
     mode=args.inference_stage
     if mode=='auto':mode='fine' if selected_stage.startswith('fine') else 'coarse'
