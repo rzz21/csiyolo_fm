@@ -323,10 +323,16 @@ def run_training(args, stage_callback=None):
     from .los_table import prepare_los_table
     for data in [train,val]:prepare_los_table(data,args.los_checkpoint,getattr(args,'los_prepare_batch_size',128))
     if not len(train) or not len(val):raise ValueError('Empty train/val split')
-    store=LabelStore(train,args)
+    store_type=LabelStore
+    if getattr(args,'parallel_worker',False):
+        from .prepared_labels import PreparedLabels
+        store_type=PreparedLabels
+    store=store_type(train,args)
     if moment_mode(args):print('Moment data view: '+json.dumps({'train':dict(train.counts),'val':dict(val.counts)}),flush=True)
     cluster_counts=Counter()
-    for data in [train,val]:
+    if getattr(args,'parallel_worker',False):
+        cluster_counts.update({int(k):v for k,v in args.prepared_cluster_counts.items()})
+    for data in ([] if getattr(args,'parallel_worker',False) else [train,val]):
         for i in range(len(data)):
             record=store.get(data,i)
             for group in record['groups']:cluster_counts[group['equivalent']['rank'] if moment_mode(args) else group['num_paths']]+=1
@@ -337,17 +343,19 @@ def run_training(args, stage_callback=None):
     if moment_mode(args) and 'moment' not in args.method:args.method+=f'_moment{args.moment_order}_{args.moment_selection}'
     out=Path(args.run_dir) if getattr(args,'managed_run',False) else run_output_dir(args,'train')
     if not getattr(args,'managed_run',False):start_run_log(out)
-    dump_json(out/'run_args.json',vars(args))
-    dump_json(out/'cluster_size_counts.json',dict(cluster_counts))
-    if moment_mode(args):dump_json(out/'data_view_counts.json',{'train':dict(train.counts),'val':dict(val.counts)})
+    metadata=Path(getattr(args,'parallel_metadata_dir',out));metadata.mkdir(parents=True,exist_ok=True)
+    dump_json(metadata/'run_args.json',vars(args))
+    dump_json(metadata/'cluster_size_counts.json',dict(cluster_counts))
+    if moment_mode(args):dump_json(metadata/'data_view_counts.json',{'train':dict(train.counts),'val':dict(val.counts)})
     if any(k>args.fine_max_paths for k in cluster_counts):print(f'Clusters exceeding fine capacity {args.fine_max_paths}: {sum(v for k,v in cluster_counts.items() if k>args.fine_max_paths)}; fine region preparation excludes these groups',flush=True)
     resuming=getattr(args,'resume_run',False)
     flow={'cluster_mode':True,'route':args.cluster_route,'args':vars(args),'stages':{},'label_dir':str(store.path.resolve()),'data_index_sha256':train.manifest['index_sha256']}
-    if resuming and (out/'workflow.json').exists():
-        flow=relocate(json.loads((out/'workflow.json').read_text()));flow['args']=vars(args)
-    def saveflow():dump_json(out/'workflow.json',flow)
+    if resuming and (metadata/'workflow.json').exists():
+        flow=relocate(json.loads((metadata/'workflow.json').read_text()));flow['args']=vars(args)
+    def saveflow():dump_json(metadata/'workflow.json',flow)
     def import_stage(path,name):
-        dest=out/name;dest.mkdir(exist_ok=True);shutil.copy2(path,dest/'best.pt')
+        dest=out/name;dest.mkdir(exist_ok=True)
+        if Path(path).resolve()!=(dest/'best.pt').resolve():shutil.copy2(path,dest/'best.pt')
         state=relocate(torch.load(path,map_location='cpu',weights_only=False))
         check_checkpoint(state,args)
         if state['channel_config']!=cfg.to_dict() or state['data_index_sha256']!=train.manifest['index_sha256']:raise ValueError('Imported stage must match channel and dataset')
@@ -369,8 +377,8 @@ def run_training(args, stage_callback=None):
         if resuming and flow['stages'].get(stage,{}).get('status')=='complete' and not args.resume:
             raise ValueError(f'Missing last checkpoint for completed stage: {stage}')
         if stage=='coarse' and args.cluster_route=='simplify' and simplifier is None:raise ValueError('Provide --simplify-checkpoint or train --cluster-stage all')
-        if stage.startswith('fine') and (coarse is None or (args.cluster_route=='simplify' and simplifier is None)):raise ValueError('Fine stage requires coarse and optional simplifier checkpoints')
-        stage_dir=out/stage;stage_dir.mkdir(exist_ok=resuming);dump_json(stage_dir/'run_args.json',dict(vars(args),stage=stage))
+        if stage.startswith('fine') and ((coarse is None and not (stage=='fine_truth' and getattr(args,'parallel_worker',False))) or (args.cluster_route=='simplify' and simplifier is None)):raise ValueError('Fine stage requires coarse and optional simplifier checkpoints')
+        stage_dir=out/stage;stage_dir.mkdir(exist_ok=resuming or getattr(args,'parallel_worker',False));dump_json(stage_dir/'run_args.json',dict(vars(args),stage=stage))
         model=create_model(stage,args,cfg).to(device)
         if stage=='fine_predicted' and fine is not None:model.load_state_dict(fine.state_dict())
         elif args.init_checkpoint and stage.startswith('fine'):
@@ -514,6 +522,7 @@ def run_training(args, stage_callback=None):
         if stage=='coarse' and stage_callback:stage_callback(coarse,simplifier,val,store,cfg,args,device,out)
         if stage.startswith('fine'):
             fine=loaded;flow['final_stage']=stage;saveflow()
+    if getattr(args,'parallel_worker',False):store.close()
     if hasattr(train.los_estimator,'db'):train.los_estimator.db.close()
     flow['status']='complete';flow['completed_through']=stages[-1];saveflow();print(f'Cluster pipeline: {out}')
 

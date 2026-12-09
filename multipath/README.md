@@ -132,6 +132,48 @@ tmux attach -t moment_direct_gpu2
 
 配置：simplify30轮/batch32（仅方法一），coarse50轮/batch128，fine_truth50轮/batch128，fine_predicted30轮/batch128；ULA64天线、1024子载波、128时延格点、102.4MHz；全部15场景、无噪声、全路径、不允许任意路径超窗；三/六径中本脚本默认六径，NMSE选基。GPU可见性分别固定2/3，进程内均为cuda:0。临时数据默认`/data5/renzhizhen/csiyolo_tmp/multipath_pretrain`，两个运行各用独立子目录；最终结果在项目outputs/train内。脚本不自动测试，训练后另行选参和测试。脚本末尾参数可覆盖Python选项，例如`--coarse-batch-size 256 --fine-batch-size 256`，方法一还可加`--simplify-batch-size 256`（需在目标GPU验证峰值显存与速度）；环境路径通过CSIYOLO_*变量覆盖。已有同名tmux会话时不会覆盖或终止它。
 
+### 固定GPU的coarse / fine_truth并行调度
+
+可选入口`tools/pretrain_parallel.py`复用`pretrain.py`参数、数据准备与现有训练实现，目前支持`--pipeline all-path`。原`pretrain.py`顺序执行不变。每次入口继承同一个CUDA_VISIBLE_DEVICES，两条分支固定在同一张GPU，不跨任务调度。
+
+- direct：准备原始路径与全部训练/验证标签 → 同时启动coarse（结束后接参数扫描）和fine_truth → 两者都结束 → fine_predicted。
+- simplify：先完成simplify，再运行上面的并行部分。两条分支各自加载冻结的同一simplify/best.pt。
+- fine_truth不加载coarse；fine_predicted加载coarse/best.pt、所选扫描参数和fine_truth/best.pt。
+- 两个进程独立设置固定seed，不保证与顺序训练的随机数消耗和最终权重逐位一致。
+
+```bash
+cd /data5/renzhizhen/csiyolo
+# GPU2：方法二；GPU3：方法一。脚本自动创建tmux。
+bash multipath/tools/scripts/pretrain_moment_parallel_server_b_gpu2.sh
+bash multipath/tools/scripts/pretrain_moment_parallel_server_b_gpu3.sh
+# 查看调度总进度
+tmux attach -t moment_direct_parallel_gpu2
+tmux attach -t moment_simplify_parallel_gpu3
+```
+
+默认coarse/fine batch均128，simplify batch32；保持之前50/50/30轮（方法一另有simplify30轮）。单卡并行会叠加显存、CPU和磁盘开销，未在服务器B验证加速比，不默认将两个并发分支都提高到256。需要尝试时在启动命令末尾传`--coarse-batch-size 256 --fine-batch-size 256`，方法一另可传`--simplify-batch-size 256`；既有顺序任务不会自动停止，不要在同一GPU无意叠加顺序与并行实验。
+
+路径沿用B脚本配置：项目`/data5/renzhizhen/csiyolo`、环境`/data5/renzhizhen/envs/lwm_dmv3_env/bin/python`、场景`/data5/renzhizhen/scenarios`、临时数据`/data5/renzhizhen/csiyolo_tmp/multipath_pretrain`。方法目录追加`_parallel`，每次一个时间戳。阶段checkpoint仍直接位于`coarse/`、`fine_truth/`、`fine_predicted/`（及可选simplify），没有复制多套ckpt。
+
+父进程独占写总`workflow.json`、`run_args.json`和`lifecycle.json`。`scheduler/<阶段>/process.log`是该子进程的完整控制台输出，`<阶段>/run.log`与`history.jsonl`仍是原有逐轮指标。观察批次进度：
+
+```bash
+tail -f /具体运行目录/scheduler/coarse/process.log
+tail -f /具体运行目录/scheduler/fine_truth/process.log
+```
+
+标签由准备进程一次生成并提交，其后训练子进程以SQLite只读连接共享；每个worker的流程元数据写在自己的scheduler子目录。两条分支都退出后才运行后续阶段，整个流程成功后统一删除临时数据。任何分支失败会停止另一条分支，保留临时数据供恢复；正常SIGINT/SIGTERM也先停止子进程，不提前删除正在读取的数据。
+
+恢复必须使用**并行入口**，不要使用原顺序入口恢复该目录；不改batch或轮数，已完成阶段跳过，未完成阶段从last.pt继续。`--resume-run`只适用于此入口创建的目录，不接管已有顺序运行：
+
+```bash
+CUDA_VISIBLE_DEVICES=2 /data5/renzhizhen/envs/lwm_dmv3_env/bin/python \
+  multipath/tools/pretrain_parallel.py --resume-run /GPU2原并行运行目录
+```
+
+可用原`pretrain.py --evaluate-run /已完成并行运行目录`重新准备数据并独立测试；推理也可继续使用标准infer.py入口。`--stop-after`保留原含义：coarse停止时只跑coarse与扫描；fine_truth停止时等待coarse扫描和fine_truth均完成；simplify停止只适用于方法一。
+
+
 ## 多场景 true_grid 预训练（推荐入口）
 
 ### Fine批处理与短基准测试
