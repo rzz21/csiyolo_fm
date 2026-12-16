@@ -1,4 +1,4 @@
-import copy,json,sys,tempfile,unittest
+import copy,json,os,sys,tempfile,unittest
 from pathlib import Path
 from unittest.mock import patch
 import numpy as np
@@ -15,7 +15,7 @@ class ParallelPretrainTests(unittest.TestCase):
                 np.savez(data/'paths.npz',raw=np.tile(raw,(3,1)),offsets=np.arange(4)*4)
                 rows=[dict(id=f'test/{i}',shard='paths.npz',row=i,split=split,tx_power_dbm=0.) for i,split in enumerate(['train','val','test'])]
                 (data/'index.jsonl').write_text(''.join(json.dumps(r)+'\n' for r in rows));(data/'manifest.json').write_text(json.dumps(dict(index_sha256='test')))
-                argv=['parallel','--cluster-target','moment-equivalent','--cluster-route',route,'--coarse-epochs','1','--fine-truth-epochs','1','--fine-predicted-epochs','1','--simplify-epochs','1','--batch-size','1','--device','cpu','--threads','1']
+                argv=['parallel','--cluster-target','moment-equivalent','--cluster-route',route,'--coarse-epochs','2','--coarse-eval-every','5','--input-device','gpu','--fine-truth-epochs','1','--fine-predicted-epochs','1','--simplify-epochs','1','--batch-size','1','--device',os.environ.get('INPUT_TEST_DEVICE','cpu'),'--threads','1']
                 with patch.object(sys,'argv',argv):a=parse_args();b=configure(a)
                 b.bs_shape=[8,1];b.n_sc=32;b.n_delay=16;b.hidden_width=2;b.fine_width=8;b.coarse_max_detections=2
                 b.data_dir=str(data);b.run_dir=str(out);b.proposal_dir=str(temporary/'proposals')
@@ -30,6 +30,10 @@ class ParallelPretrainTests(unittest.TestCase):
                     self.assertEqual(len(c.children),2)
                     c.wait()
                     self.assertTrue((out/'fine_truth/best.pt').exists());self.assertTrue((out/'coarse_selection.json').exists())
+                    history=[json.loads(line) for line in (out/'coarse/history.jsonl').read_text().splitlines()]
+                    self.assertNotIn('cluster_f1',history[0]['val'])
+                    self.assertIn('cluster_f1',history[1]['val'])
+                    self.assertEqual(len(json.loads((out/'coarse_selection.json').read_text())['rows']),9)
                     # A one-step untrained coarse model need not pass the real sweep thresholds.
                     b.coarse_conf_thres=0.;b.coarse_nms_distance=1.
                     c.launch('fine_predicted');c.wait()

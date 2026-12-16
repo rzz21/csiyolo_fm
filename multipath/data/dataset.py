@@ -118,6 +118,8 @@ class PathDataset(torch.utils.data.Dataset):
             std = np.sqrt(full_power/(10**(self.snr/10))/2)
             noise = (std*(rng.standard_normal(full.shape)+1j*rng.standard_normal(full.shape))).astype(np.complex64)
         full_observed = full+noise
+        if self.snr is not None:
+            scale = max(np.sqrt(np.mean(np.abs(full_observed.astype(np.complex128))**2)), 1e-30)
         true_los = synthesize(params[los], g[los], self.config, allow_delay_alias=True)
         estimate = None
         if self.role == 'los':

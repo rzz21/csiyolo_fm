@@ -47,9 +47,11 @@ def parse_args():
     p.add_argument('--stop-after',choices=['simplify','coarse','fine_truth','fine_predicted'],default='fine_predicted')
     p.add_argument('--prepare-only',action='store_true',help='Write persistent counts/IDs, then remove temporary data without training.')
     p.add_argument('--test-after',action='store_true',help='Fixed-threshold full-CSI LS test after training; not a test sweep.')
-    p.add_argument('--input-device',choices=['cpu','gpu'],default='cpu',help='Fine train/validation-loss input synthesis backend.')
+    p.add_argument('--input-device',choices=['cpu','gpu'],default='cpu',help='Coarse and fine input synthesis backend.')
     p.add_argument('--gpu-input-batch-size',type=int,default=32)
     p.add_argument('--los-prepare-batch-size',type=int,default=128)
+    p.add_argument('--coarse-eval-every',type=int,default=5)
+    p.add_argument('--coarse-eval-batch-size',type=int,default=128)
     p.add_argument('--fine-truth-eval-every',type=int,default=5)
     p.add_argument('--fine-padding-ratio',type=float,default=2.)
     p.add_argument('--fine-padded-cells',type=int,default=262144)
@@ -65,7 +67,7 @@ def parse_args():
     if a.simplify_epochs<1 or a.slots<1 or (a.simplify_batch_size is not None and a.simplify_batch_size<1):p.error("Invalid simplify/slots settings")
     if a.resume_run and a.evaluate_run:p.error('Choose resume-run or evaluate-run')
     if a.gpu_input_batch_size<1 or a.los_prepare_batch_size<1 or a.fine_truth_eval_every<1 or a.fine_padding_ratio<1 or a.fine_padded_cells<1 or a.fine_sample_cache<0 or a.progress_batches<0:p.error('Invalid fine acceleration settings')
-    if min(a.los_epochs,a.los_batch_size,a.batch_size,a.threads,a.coarse_epochs,a.fine_truth_epochs,a.fine_predicted_epochs,a.fine_max_paths,a.shard_size)<=0:p.error('Counts must be positive')
+    if min(a.coarse_eval_every,a.coarse_eval_batch_size,a.los_epochs,a.los_batch_size,a.batch_size,a.threads,a.coarse_epochs,a.fine_truth_epochs,a.fine_predicted_epochs,a.fine_max_paths,a.shard_size)<=0:p.error('Counts must be positive')
     if any(v is not None and v<=0 for v in [a.coarse_batch_size,a.fine_batch_size]):p.error('Batch sizes must be positive')
     if not 0<=a.fine_conf_thres<=1 or a.lr<=0 or a.los_lr<=0:p.error('Invalid threshold/lr')
     return a
@@ -105,6 +107,8 @@ def configure(a):
     from multipath.equivalent import enabled
     if enabled(b):b.method=f'cluster_{b.cluster_route}_{a.pipeline}_moment{b.moment_order}_{b.moment_selection}_regions'
     b.run_id=None
+    b.coarse_eval_every=getattr(a,'coarse_eval_every',1)
+    b.coarse_eval_batch_size=getattr(a,'coarse_eval_batch_size',1)
     for k in ['input_device','gpu_input_batch_size','los_prepare_batch_size','fine_truth_eval_every','fine_padding_ratio','fine_padded_cells','fine_sample_cache','progress_batches']:
         setattr(b,k,getattr(a,k,{'input_device':'cpu','gpu_input_batch_size':32,'los_prepare_batch_size':128,'fine_truth_eval_every':5,'fine_padding_ratio':2.,'fine_padded_cells':262144,'fine_sample_cache':128,'progress_batches':200}[k]))
     b.execution_version='batched_fine_v1'
@@ -116,24 +120,33 @@ def tune_coarse(model,simplifier,val,store,cfg,args,device,out):
     from multipath.resume import sweep_rows
     previous=sweep_rows(out) if getattr(args,'resume_run',False) else {}
     rows=[]
+    missing=[(c,n) for c in [.1,.3,.5] for n in [.5,.75,1.] if (c,n) not in previous]
+    shared={}
+    if missing and hasattr(args,'coarse_eval_batch_size'):
+        from multipath.clusters.coarse_sweep import sweep
+        shared=sweep(model,simplifier,val,store,cfg,args,device,out,missing)
     for conf in [.1,.3,.5]:
         for nms in [.5,.75,1.]:
             args.coarse_conf_thres=conf;args.coarse_nms_distance=nms
             if (conf,nms) in previous:
                 rows.append(previous[conf,nms]);print(f'Reusing coarse sweep conf={conf} nms={nms}',flush=True);continue
-            m=evaluate_coarse(val,store,model,simplifier,cfg,args,device)
-            row=dict(conf=conf,nms=nms,metrics=m['groups']['all'],coverage=m['overall_member_coverage'])
+            if shared:
+                row=shared[conf,nms]
+            else:
+                m=evaluate_coarse(val,store,model,simplifier,cfg,args,device)
+                row=dict(conf=conf,nms=nms,metrics=m['groups']['all'],coverage=m['overall_member_coverage'])
             rows.append(row);print('coarse validation sweep',json.dumps(row),flush=True)
     best=max(rows,key=lambda r:r['metrics']['f1'] or 0)
     args.coarse_conf_thres=best['conf'];args.coarse_nms_distance=best['nms']
     dump_json(out/'coarse_selection.json',dict(rows=rows,selected=best,checkpoint='coarse/best.pt',split='val'))
+    (out/'coarse'/'sweep_progress.json').unlink(missing_ok=True)
 
 
 def main():
     a=parse_args();existing=None
     if a.resume_run:
         from multipath.resume import run_existing
-        return run_existing(a.resume_run, overrides={k:getattr(a,k) for k in ['input_device','gpu_input_batch_size','los_prepare_batch_size','fine_truth_eval_every','fine_padding_ratio','fine_padded_cells','fine_sample_cache','progress_batches']} | ({'fine_batch_size':a.fine_batch_size} if a.fine_batch_size else {}))
+        return run_existing(a.resume_run, overrides={k:getattr(a,k) for k in ['coarse_eval_every','coarse_eval_batch_size','input_device','gpu_input_batch_size','los_prepare_batch_size','fine_truth_eval_every','fine_padding_ratio','fine_padded_cells','fine_sample_cache','progress_batches']} | ({'fine_batch_size':a.fine_batch_size} if a.fine_batch_size else {}))
     if a.evaluate_run:
         existing=a.evaluate_run.resolve()
         original=relocate(json.loads((existing/'launch_args.json').read_text()))

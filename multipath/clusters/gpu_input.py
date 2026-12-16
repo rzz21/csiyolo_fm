@@ -1,4 +1,4 @@
-"""Batched on-device CSI synthesis for fine loss passes; CPU retains labels and I/O."""
+"""Batched on-device CSI synthesis for coarse and fine passes; CPU retains labels and I/O."""
 import numpy as np
 import torch
 from multipath.data.physics import parameters,gains
@@ -44,6 +44,8 @@ def input_batch(data,indices,device):
             std=s/np.sqrt(10**(data.snr/10)*2)
             noises.append((std*(rng.standard_normal((*cfg.shape,cfg.n_sc))+1j*rng.standard_normal((*cfg.shape,cfg.n_sc)))).astype(np.complex64))
         full=full+torch.as_tensor(np.stack(noises),device=device)
+        scale=(full.real.double().square()+full.imag.double().square()).mean(dim=(1,2,3)).sqrt().clamp_min(1e-30)
+        scales=scale.cpu().numpy()
     if data.role=='nlos':full=full-synthesize_batch(remove_p,remove_g,cfg,device)
     normalized=full/scale.to(torch.float32)[:,None,None,None]
     ad=torch.fft.ifft(torch.fft.fft2(normalized,dim=(1,2),norm='ortho'),dim=3,norm='ortho')

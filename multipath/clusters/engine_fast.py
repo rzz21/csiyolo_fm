@@ -20,7 +20,7 @@ from multipath.equivalent import enabled as moment_mode
 from multipath.equivalent.config import check_checkpoint
 from .labels import LabelStore,signed_delta
 from .models import Simplifier,CoarseDetector,FineDetector,coarse_loss,fine_loss,decode_coarse
-from .patches import crop,local_target,fine_decode
+from .patches import region_window,crop,local_target,fine_decode
 from .fast import FineDetector,fine_loss,SampleCache,attach_cache,loss_observation
 
 
@@ -215,18 +215,45 @@ def serializable(x):
     return x
 
 
+def coarse_batch(data,store,indices,cfg,args,device,full=False):
+    needs_live_los=getattr(data,'mode',None)=='estimated' and not hasattr(data,'los_table')
+    if getattr(args,'input_device','cpu')=='gpu' and not full and not needs_live_los:
+        from .gpu_input import samples as prepare
+        prepared=prepare(data,store,list(map(int,indices)),cfg,device,getattr(args,'gpu_input_batch_size',32))
+        items=[prepared[int(i)] for i in indices]
+    else:
+        items=[sample(data,store,int(i)) for i in indices]
+    return torch.stack([item[0] for item in items]).to(device),items
+
+
+def coarse_batches(data,store,model,simplifier,cfg,args,device,start=0,full=False):
+    size=getattr(args,'coarse_eval_batch_size',1)
+    for offset in range(start,len(data),size):
+        indices=range(offset,min(offset+size,len(data)))
+        images,items=coarse_batch(data,store,indices,cfg,args,device,full)
+        yield items,model(coarse_input(images,simplifier,args))
+
+
+def coarse_predictions(data,store,model,simplifier,cfg,args,device,full):
+    decoder=decode_coarse
+    if moment_mode(args):
+        from multipath.equivalent.coarse import decode as decoder
+    for items,outputs in coarse_batches(data,store,model,simplifier,cfg,args,device,full=full):
+        predictions=decoder(outputs,cfg,args.coarse_conf_thres,args.coarse_nms_distance,args.coarse_max_detections)
+        for (_,o,t),pred in zip(items,predictions):
+            yield o,t,pred
+
+
 def evaluate_coarse(data,store,model,simplifier,cfg,args,device,stream=None,fit=False):
     if moment_mode(args) and fit:raise ValueError('Region centers are not rays; coarse gain fitting is unavailable')
     delay_tol=getattr(args,'delay_tol_ns',10.);space_tol=getattr(args,'spatial_tol_bins',1.)
     acc=Accumulator(cfg,delay_tol,space_tol);hits=matched_members=all_members=0
     proposals=duplicates=background=0;original_errors=[];equivalent_errors=[]
     with torch.no_grad():
-        for i in range(len(data)):
-            image,o,t=sample(data,store,i)
-            pred=coarse_predict(model,simplifier,image[None].to(device),cfg,args)[0]
+        for o,t,pred in coarse_predictions(data,store,model,simplifier,cfg,args,device,fit):
             pairs=acc.update(pred,t);used=set(pairs[:,0]);windows=[]
             for region in pred['regions']:
-                _,_,w=crop(image,region,cfg,args.patch_context_bins);windows.append(w)
+                windows.append(region_window(region,cfg,args.patch_context_bins))
             all_members+=len(o['params']);proposals+=len(pred['params'])
             for pr,gt in pairs:
                 members=t['groups'][gt]['members']
@@ -456,7 +483,9 @@ def run_training(args, stage_callback=None):
                                     loss,values=moment_loss(model(patches,coordinates,spacing(cfg,device)),targets,args.fine_complex_gain_loss_weight)
                                 else:loss,values=fine_loss(model(patches,coordinates,spacing(cfg,device)),targets)
                             else:
-                                samples=[sample(data,store,int(i)) for i in batch];image=torch.stack([s[0] for s in samples]).to(device)
+                                image,samples=coarse_batch(data,store,batch,cfg,args,device,full=stage=='simplify')
+                                compute_started=time.time()
+                                prepare_seconds+=compute_started-batch_started
                                 if stage=='simplify':
                                     targets=[]
                                     for _,o,t in samples:
@@ -476,17 +505,22 @@ def run_training(args, stage_callback=None):
                                 optimizer.zero_grad(set_to_none=True);loss.backward();torch.nn.utils.clip_grad_norm_(model.parameters(),10);optimizer.step()
                         for k,v in values.items():totals[k]=totals.get(k,0)+v
                         batches+=1
-                        if stage.startswith('fine'):
+                        if stage=='coarse' or stage.startswith('fine'):
                             compute_seconds+=time.time()-compute_started
                             interval=getattr(args,'progress_batches',200)
                             if batches==1 or (interval and batches%interval==0):
-                                print(f'{stage} epoch={epoch+1} {split} batches={batches}/{(len(order)+args.batch_size-1)//args.batch_size} elapsed_s={time.time()-split_started:.1f} prepare_host_s={prepare_seconds:.1f} compute_host_s={compute_seconds:.1f} cache_hits={data.fine_sample_cache.hits} cache_misses={data.fine_sample_cache.misses}',flush=True)
+                                cache_stats='' if stage=='coarse' else f' cache_hits={data.fine_sample_cache.hits} cache_misses={data.fine_sample_cache.misses}'
+                                print(f'{stage} epoch={epoch+1} {split} batches={batches}/{(len(order)+args.batch_size-1)//args.batch_size} elapsed_s={time.time()-split_started:.1f} prepare_host_s={prepare_seconds:.1f} compute_host_s={compute_seconds:.1f}{cache_stats}',flush=True)
                     data.loss_input=False
                     metrics[split]={k:v/batches for k,v in totals.items()}
+                    if stage=='coarse':metrics[split].update(prepare_host_s=prepare_seconds,compute_host_s=compute_seconds)
                     if stage.startswith('fine'):metrics[split].update(member_coverage=coverage_hits/coverage_total if coverage_total else None,mean_patch_cells=patch_cells/max(patch_count,1),regions=patch_count)
                 print(f'{stage} epoch={epoch+1}: loss passes complete; detection evaluation next if scheduled',flush=True)
-                if stage=='coarse':
+                if stage=='coarse' and ((epoch+1)%getattr(args,'coarse_eval_every',1)==0 or epoch+1==args.epochs):
+                    eval_start=time.time()
                     model.eval();coarse_report=evaluate_coarse(val,store,model,simplifier,cfg,args,device)
+                    metrics['val']['detection_seconds']=time.time()-eval_start
+                    coarse_report['epoch']=epoch
                     dump_json(stage_dir/'val_metrics_last.json',coarse_report)
                     metrics['val']['cluster_f1']=coarse_report['groups']['all']['f1']
                     metrics['val']['matched_region_member_coverage']=coarse_report['matched_region_member_coverage']

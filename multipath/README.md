@@ -2,6 +2,22 @@
 
 本项目从射线参数合成 CSI，研究等效簇检测和簇内多径细分。当前网络输出路径参数，不执行散射体坐标定位。
 
+## 推理可用信息与评价边界
+
+正式级联推理只允许使用当前信道的完整复数观测 CSI、已知阵列和 OFDM 配置、训练好的权重及验证集选定的参数。estimated 额外假设已知当前输入中是否存在 LOS。不得用真实径数、位置、增益、簇成员、真实区域或无噪声参考信道指导逐样本预测。
+
+| 路线 | 推理时如何处理 LOS |
+|---|---|
+| all-path | 直接检测全部目标径，无需 LOS 标记 |
+| nlos / estimated | 仿真从输入路径标记取得 LOS 存在性。无 LOS 时直接检测，有 LOS 时网络从完整观测估计位置，单径 LS 拟合复增益并减去估计响应。缓存保存同一估计过程的结果。未知存在性时还需分类或拒检机制 |
+| nlos / oracle | 使用真实 LOS 响应，仅作对照。推理默认可能继承训练设置，使用 oracle 训练的权重做实际评价时请显式传入 `--los-source estimated --los-checkpoint 路径` |
+
+正式级联使用 `--region-source predicted`，仅根据 coarse 预测裁剪 fine 区域。即使加载 `fine_truth/best.pt` 也可以这样评价。`--region-source truth` 和 fine_truth 训练时的真值区域验证只用于诊断。simplify 路线推理使用网络生成的简化图。开启 `--fit-complex-gain` 后，最终级联在消除前的完整观测上固定预测位置联合拟合所有复增益，包括重新估计 LOS 幅度和相位。拟合结果不反馈重跑检测。
+
+当前入口是仿真评测程序，仍读取射线文件合成观测、筛选样本、生成标签和计算指标。前向筛选、输入功率筛选、按真值判断超窗或可分性属于离线数据设定，不能假设实测 CSI 可按真实路径执行这些操作。旧模式 15 场景扫描保留全部输入径，20 dB 用于目标和目标超窗筛选。结果只代表筛选后样本。
+
+**观测归一化** 输入与标签共用加噪后、消除 LOS 前的完整观测 CSI 的 RMS。仿真用干净信道功率设定噪声方差，重建评价仍以干净信道为参考。无噪声结果不变。历史加噪权重训练时使用干净信道 RMS，复现实验需注意尺度差异。estimated 加噪时使用 CPU 输入生成（`--input-device cpu`），逐次估计 LOS，不复用无噪声 LOS 表。
+
 ## 阅读顺序
 
 1. 数据生成与物理约定。
@@ -132,6 +148,23 @@ tmux attach -t moment_direct_gpu2
 
 配置：simplify30轮/batch32（仅方法一），coarse50轮/batch128，fine_truth50轮/batch128，fine_predicted30轮/batch128；ULA64天线、1024子载波、128时延格点、102.4MHz；全部15场景、无噪声、全路径、不允许任意路径超窗；三/六径中本脚本默认六径，NMSE选基。GPU可见性分别固定2/3，进程内均为cuda:0。临时数据默认`/data5/renzhizhen/csiyolo_tmp/multipath_pretrain`，两个运行各用独立子目录；最终结果在项目outputs/train内。脚本不自动测试，训练后另行选参和测试。脚本末尾参数可覆盖Python选项，例如`--coarse-batch-size 256 --fine-batch-size 256`，方法一还可加`--simplify-batch-size 256`（需在目标GPU验证峰值显存与速度）；环境路径通过CSIYOLO_*变量覆盖。已有同名tmux会话时不会覆盖或终止它。
 
+### 多场景 coarse 加速与原目录恢复
+
+`pretrain.py` 和 `pretrain_parallel.py` 的 coarse 训练与验证 loss 每轮都计算，仍按验证 loss 选 best.pt，每轮保存 last.pt。默认 `--coarse-eval-every 5` 只在第 5、10、… 轮及最后一轮计算完整检测指标。设为 1 恢复逐轮评价。`val_metrics_last.json` 的 epoch 从 0 开始，未评价轮次的日志省略 cluster_f1。
+
+- `--input-device gpu` 让 coarse 使用设备端批量 CSI 合成、归一化、FFT 和截断。CPU 保留射线读取、标签、匹配和 NMS。direct 和 simplify 都支持。训练 batch 和损失权重不变。CPU/GPU 浮点结果可能略有差异。
+- `--gpu-input-batch-size 32` 控制合成分块，`--coarse-eval-batch-size 128` 控制检测评价与扫描前向批量。显存不足可单独调小，训练 batch 不变。
+- 扫描在 best.pt 上按原顺序比较 3 个置信度和 3 个 NMS。每批一次网络前向，每个 NMS 复用最低阈值下按分数排序的候选。仅累计选参用的 all 组和区域覆盖率。每约 5000 条验证信道原子更新 coarse/sweep_progress.json，恢复后从上次保存位置继续，写完 coarse_selection.json 后清除进度。兼容历史已完成组合。
+- `--progress-batches 200` 控制 coarse 和 fine 的进度打印。prepare_host_s 和 compute_host_s 是主机计时，包含同步等待，不能直接当作 CUDA 内核耗时。detection_seconds 是完整检测评价耗时。
+
+并行任务停止并确认原目录没有活跃 worker 后，可执行
+
+```bash
+python -u multipath/tools/pretrain_parallel.py --resume-run "$RUN" --input-device gpu --gpu-input-batch-size 32 --coarse-eval-every 5 --coarse-eval-batch-size 128
+```
+
+并行恢复允许显式覆盖以上五个计算参数，记录在 lifecycle.json 的 resume_options。已有字段默认沿用，老运行缺少的两个 coarse 评价参数采用 5 和 128。launch_args.json 保留首次启动配置。已完成阶段跳过，未完成阶段从 last.pt 后一轮继续。中断时尚未保存的轮次需要重跑。
+
 ### 固定GPU的coarse / fine_truth并行调度
 
 可选入口`tools/pretrain_parallel.py`复用`pretrain.py`参数、数据准备与现有训练实现，目前支持`--pipeline all-path`。原`pretrain.py`顺序执行不变。每次入口继承同一个CUDA_VISIBLE_DEVICES，两条分支固定在同一张GPU，不跨任务调度。
@@ -178,7 +211,7 @@ CUDA_VISIBLE_DEVICES=2 /data5/renzhizhen/envs/lwm_dmv3_env/bin/python \
 
 ### Fine批处理与短基准测试
 
-可选 `--input-device cpu|gpu`，默认cpu。gpu仅用于fine训练及验证loss的输入生成：CPU读路径和标签，GPU分批合成完整CSI、计算完整RMS、按已预生成LOS参数消除、FFT/IFFT及128格截断，随后裁patch。同一训练batch的重复信道只合成一次。`--gpu-input-batch-size 32` 限制一次合成的信道数，不改变fine的batch大小或优化器更新次数；通过批量矩阵乘法避免展开“信道×路径×天线×子载波”四维贡献。GPU使用双精度相位、complex64矩阵乘法与FFT，数值有浮点差异，非逐位复现。estimated要求无噪声且LOS表已准备；direct/oracle支持按原CPU随机种子产生配对噪声。完整检测评价、LOS预生成及coarse输入仍保留原CPU流程。
+可选 `--input-device cpu|gpu`，默认cpu。gpu用于coarse训练、验证、扫描和fine训练及验证loss的输入生成：CPU读路径和标签，GPU分批合成完整CSI、计算完整RMS、按已预生成LOS参数消除、FFT/IFFT及128格截断，随后裁patch。同一训练batch的重复信道只合成一次。`--gpu-input-batch-size 32` 限制一次合成的信道数，不改变fine的batch大小或优化器更新次数；通过批量矩阵乘法避免展开“信道×路径×天线×子载波”四维贡献。GPU使用双精度相位、complex64矩阵乘法与FFT，数值有浮点差异，非逐位复现。estimated要求无噪声且LOS表已准备；direct/oracle支持按原CPU随机种子产生配对噪声。fine完整检测评价及LOS预生成仍保留原CPU输入流程。
 
 短测命令加 `--input-device gpu` 会在同一进程依次对比当前CPU输入（timings中mode=fast）和GPU输入（mode=gpu），而不是旧网络。示例：
 
@@ -344,7 +377,7 @@ oracle 训练默认仍以 oracle 验证和推理，不自动切换 estimated。�
 1. `prepare.py`读取原始MAT路径与BS/UE元数据，排除原始空信道和无前向径信道；合格记录仍保存其全部原始路径。记录路径分片位置、split和来源ID，不保存全部CSI张量。
 2. Dataset按split选择记录，再做前向、相对功率、径数、时延窗口和可分辨性筛选。功率/前向筛选后的路径同时用于合成与标签；不会在输入里留下未标注的被筛路径。可分辨性条件是每对路径至少有一个参数轴距离≥1个原生格点。
 3. 用筛选后的参数合成H。direct保留LOS和NLOS；oracle仅减去已知真实LOS复分量，标签也只保留NLOS。网络没有LOS/NLOS分类输出，LOS标记用于LOS训练样本筛选、已知状态分流、oracle操作及评价分组。分组径数/近邻标记仍按消除前视图确定；`stats.py`也统计消除前视图。
-4. 可选复高斯白噪声；训练噪声种子随epoch变化，验证与独立推理固定。以消除前无噪CSI的RMS归一化（仿真约定）。空间FFT、频率IFFT、空间fftshift，截取从零开始的时延窗口。分离实部、虚部形成输入；并非只输入幅值高亮图。
+4. 可选复高斯白噪声；训练噪声种子随epoch变化，验证与独立推理固定。以加噪后、消除前完整观测CSI的RMS归一化。空间FFT、频率IFFT、空间fftshift，截取从零开始的时延窗口。分离实部、虚部形成输入；并非只输入幅值高亮图。
 5. 网络前向：2通道输入→多核卷积块→两次步长2下采样→上采样并拼接编码特征→再融合到较粗尺度→三尺度检测头。块使用1×1投影、3/5深度卷积分支、残差、GroupNorm及SiLU。空间周期padding，时延零padding。
 6. `hidden-width=w`是最细层的特征通道数，三个层级为w/2w/4w。`slots=S`是每尺度每格的候选路径容量，既不是总径数，也不是物理簇数。三个尺度都监督完整真值集合，推理时再跨尺度去重。维度D=2（ULA）或3（UPA），每slot输出D个位置logit、1个存在性logit，以及可选1个log幅度。输出形状为`[batch,S,D+1+amp,*scale_grid]`。默认ULA网格分别64×128、32×64、16×32；UPA分别8×8×128、4×4×64、2×2×32。
 7. 训练标签位置换算到每尺度格点，将同格真值与slot按位置代价做匈牙利匹配。位置sigmoid为格内偏移。超过S的同格目标在该尺度不能全部监督，计入overflow；其他尺度可能仍能分开，评价时不会因此删掉真值。
@@ -542,7 +575,7 @@ simplify（仅方法一）
 
 旧模式（`--cluster-target true-paths`）粗网络沿用多尺度卷积编码器，每格slot预测存在性、代表径位置/幅度、区域中心相对代表径的偏移和各轴跨度。新等效模式使用前述区域中心头，不输出幅度与额外中心偏移。
 代表径与区域中心不是同一个量。粗损失为Focal BCE + 5×位置MSE + 0.2×幅度SmoothL1 + region-weight×区域SmoothL1。
-简化网络损失为实/虚两通道MSE，原输入与目标共用完整无噪信道RMS；仅评价保留的角时延窗口。
+简化网络损失为实/虚两通道MSE，原输入与目标共用消除前完整观测信道RMS；仅评价保留的角时延窗口。
 
 ### 原生patch、整数扰动与局部网络
 
@@ -942,3 +975,23 @@ DeepMIMO准备阶段可用 `tools/prepare.py --path-sector all` 保存所有非�
 全部弱径参与完整CSI合成，归一化和完整CSI NMSE也包含它们。辅助指标weak_truth/weak_matched只统计窗口内弱径，weak_outside_window单独报告窗口外数量。窗口外原始时延不作为可检出目标；非整数格点路径仍可能在窗口内产生泄漏。若弱径超过完整OFDM周期，合成保留其原始时延的频域指数（采样频率上自然产生时延周期歧义），不截掉或手动折叠其物理标签；这不是显式时域ISI/ICI仿真。
 
 LOS训练仍监督真实LOS，不因弱NLOS超窗排除样本；若LOS本身超窗，则不纳入LOS定位训练。不能从窗口内唯一恢复窗口外LOS。新旧准备数据身份可能不同，因此不能用新筛选数据静默加载旧数据指纹权重。
+
+
+## 旧模式 fine_truth 级联阈值扫描
+
+`tools/sweep_pretrain_fine_truth.py --run 原预训练目录` 在**验证集**固定 `coarse/best.pt`、`coarse_selection.json` 中的置信度和 NMS，以及 `fine_truth/best.pt`，扫描 fine 置信度。区域来自 coarse 实际预测，不使用真实簇区域。estimated 路线沿用该运行的 LOS 网络估计消除，最终另报告合并 LOS 的全路径指标。不会加载正在训练的 fine_predicted。
+
+两项现有15场景实验可分别启动：
+
+```bash
+bash multipath/tools/scripts/sweep_pretrain_fine_truth_gpu0.sh
+bash multipath/tools/scripts/sweep_pretrain_fine_truth_gpu1.sh
+```
+
+默认全部验证信道，阈值为 `0.01 0.03 0.05 0.1 0.15 0.2 0.25 0.3 0.35 0.4 0.45 0.5 0.6 0.7 0.8`。可在 shell 命令末尾覆盖 `--thresholds ...`、`--sample-num 2000`（抽样检查）、`--progress-every 1000`、`--no-fit-complex-gain`。两个脚本固定物理 GPU0/1，内部均使用 `cuda:0`；不会创建 tmux，也不会中止现有训练。
+
+每个信道只执行一次 coarse/fine 前向，保留最低阈值候选后分别筛选，没有新增 fine NMS。默认各阈值都做联合复增益 LS，记录完整原始 CSI 的 NMSE。`primary_*` 为检测任务指标（estimated 为 NLOS）；`full_*` 为加回估计 LOS 后的全路径指标。幅度误差默认来自网络输出，LS 后幅度误差另见 `fitted_amplitude_metrics`。误差只统计匹配成功的路径。为限制全量多阈值扫描的内存，使用累计统计，不保存逐路径预测、AP 和 PR 曲线。
+
+结果位于 `原运行/fine_truth/cascade_sweep/YYYYMMDD_HHMMSS/`：`run_args.json`、`run.log`、`status.json`、权重快照 `checkpoints/`、每阈值 `thr*/metrics.json`、总表 `summary.csv/json`，全部完成后生成 `best.json`，分别列出最佳全路径 F1、任务 F1 和完整 CSI NMSE。扫描中每1000个信道保存部分结果（`complete=false`）；不覆盖训练文件，不更改 fine_predicted 使用的参数。选择阈值后仍需独立测试集评价。
+
+扫描会在数据运行临时目录的同级建立 `fine_truth_sweep_*`，硬链接原始只读路径文件，并复制小型 LOS 缓存，避免原训练结束清理数据影响扫描。扫描正常结束、普通异常或 SIGINT/SIGTERM 时清理自身缓存；SIGKILL 无法执行清理。不要在扫描尚未建立缓存前删除源数据。

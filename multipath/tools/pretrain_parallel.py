@@ -128,6 +128,19 @@ class Coordinator:
             print(f'Pipeline: {self.out}; temporary cleanup={self.state["cleanup_complete"]}',flush=True)
 
 
+def resume_options(cli, saved, argv):
+    explicit={arg.split('=',1)[0] for arg in argv}
+    changes={}
+    for name in ('input_device','gpu_input_batch_size','coarse_eval_every','coarse_eval_batch_size','progress_batches'):
+        flag='--'+name.replace('_','-')
+        old=getattr(saved,name,None)
+        if old is None or flag in explicit:
+            value=getattr(cli,name)
+            setattr(saved,name,value)
+            if old!=value:changes[name]=dict(previous=old,current=value)
+    return changes
+
+
 def main():
     if len(sys.argv)>1 and sys.argv[1]=='--worker':return worker(sys.argv[2],sys.argv[3])
     a=sequential.parse_args()
@@ -136,10 +149,16 @@ def main():
         out=a.resume_run.resolve();state=relocate(json.loads((out/'lifecycle.json').read_text()))
         if state.get('execution')!='parallel_fixed_gpu_v1':raise ValueError('Use pretrain.py to resume sequential runs; parallel entry resumes its own runs only')
         if state['status']=='complete':print(f'Already complete: {out}');return
+        cli=a
         a=SimpleNamespace(**relocate(json.loads((out/'launch_args.json').read_text())))
         b=SimpleNamespace(**relocate(json.loads((out/'run_args.json').read_text())))
         flow=relocate(json.loads((out/'workflow.json').read_text()));temporary=Path(state['temporary_dir'])
-        start_run_log(out);Coordinator(a,b,out,temporary,state,flow).run();return
+        changes=resume_options(cli,b,sys.argv[1:])
+        if changes:
+            state.setdefault('resume_options',[]).append(dict(time=time.time(),changes=changes))
+        start_run_log(out)
+        print('Resume acceleration overrides:',changes,flush=True)
+        Coordinator(a,b,out,temporary,state,flow).run();return
     if a.pipeline!='all-path':raise ValueError('Initial fixed-GPU parallel scheduler supports --pipeline all-path')
     if a.stop_after=='simplify' and a.cluster_route!='simplify':raise ValueError('simplify stop requires simplify route')
     b=sequential.configure(a);b.method+='_parallel'

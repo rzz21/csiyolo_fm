@@ -5,7 +5,7 @@ from multipath.clusters.labels import signed_delta,wrap
 from multipath.data.physics import from_grid
 
 
-def crop(image,region,cfg,context=2,jitter=0,rng=None):
+def region_window(region,cfg,context=2,jitter=0,rng=None):
     center=np.asarray(region['center'],float).copy();width=np.asarray(region['width'],float)
     if jitter:center+=(rng or np.random.default_rng()).integers(-jitter,jitter+1,size=len(center))
     # At most one complete spatial period; small predicted extents retain context.
@@ -14,6 +14,13 @@ def crop(image,region,cfg,context=2,jitter=0,rng=None):
     for axis,n in enumerate(cfg.grid_shape[:-1]):
         if stop[axis]-start[axis]+1>n:stop[axis]=start[axis]+n-1
     mid=(start+stop)/2;half=np.maximum((stop-start)/2,1.)
+    return {'start':start.tolist(),'stop':stop.tolist(),'mid':mid.tolist(),'half':half.tolist()}
+
+
+def crop(image,region,cfg,context=2,jitter=0,rng=None):
+    window=region_window(region,cfg,context,jitter,rng)
+    start,stop=window['start'],window['stop']
+    mid,half=np.asarray(window['mid']),np.asarray(window['half'])
     vectors=[np.arange(a,b+1) for a,b in zip(start,stop)]
     patch=image
     for axis,(indices,n) in enumerate(zip(vectors,cfg.grid_shape)):
@@ -23,8 +30,8 @@ def crop(image,region,cfg,context=2,jitter=0,rng=None):
         if axis==len(vectors)-1:
             shape=[1]*patch.ndim;shape[-1]=len(indices);patch=patch*patch.new_tensor(valid).reshape(shape)
     mesh=np.stack(np.meshgrid(*vectors,indexing='ij'),-1)
-    local=((mesh-mid)/half).reshape(-1,len(center)).astype(np.float32)
-    return patch,torch.as_tensor(local,device=image.device),{'start':start.tolist(),'stop':stop.tolist(),'mid':mid.tolist(),'half':half.tolist()}
+    local=((mesh-mid)/half).reshape(-1,len(mid)).astype(np.float32)
+    return patch,torch.as_tensor(local,device=image.device),window
 
 
 def local_target(coord,log_amp,window,cfg):

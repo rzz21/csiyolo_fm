@@ -62,5 +62,7 @@ class FastTests(unittest.TestCase):
             d.role=role;d.mode=mode
             for snr in [None,20.]:
                 d.snr=snr;a=d.observation(0);b=loss_observation(d,0)
+                expected=np.sqrt(np.mean(np.abs(a['full_observed'].astype(np.complex128))**2))
+                np.testing.assert_allclose(a['scale'],expected,rtol=1e-12,atol=0)
                 for key in ['observed','params','gain','los','scale']:np.testing.assert_allclose(a[key],b[key],rtol=1e-7,atol=1e-10)
                 self.assertNotIn('full_clean',b);self.assertNotIn('true_los',b)

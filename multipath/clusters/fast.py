@@ -105,6 +105,7 @@ def loss_observation(data,index):
         rng=np.random.default_rng(stable_seed(m['id'],data.seed+data.epoch*1000003))
         std=np.sqrt(power/(10**(data.snr/10))/2)
         full=full+(std*(rng.standard_normal(full.shape)+1j*rng.standard_normal(full.shape))).astype(np.complex64)
+        scale=max(np.sqrt(np.mean(np.abs(full.astype(np.complex128))**2)),1e-30)
     if data.role=='nlos':
         if data.mode=='estimated' and il.any():
             if isinstance(data.los_estimator,CachedLOS):data.los_estimator.key=m['id']+':'+str(m['input_ids'])

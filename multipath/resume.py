@@ -23,8 +23,8 @@ def sweep_rows(out):
     selection=out/'coarse_selection.json'
     if selection.exists():
         for row in relocate(json.loads(selection.read_text()))['rows']:rows[row['conf'],row['nms']]=row
-    log=out/'run.log'
-    if log.exists():
+    for log in (out/'run.log',out/'scheduler/coarse/process.log'):
+        if not log.exists():continue
         for line in log.read_text().splitlines():
             if not line.startswith('coarse validation sweep '):continue
             try:row=relocate(json.loads(line[len('coarse validation sweep '):]))
