@@ -977,7 +977,15 @@ DeepMIMO准备阶段可用 `tools/prepare.py --path-sector all` 保存所有非�
 LOS训练仍监督真实LOS，不因弱NLOS超窗排除样本；若LOS本身超窗，则不纳入LOS定位训练。不能从窗口内唯一恢复窗口外LOS。新旧准备数据身份可能不同，因此不能用新筛选数据静默加载旧数据指纹权重。
 
 
-## 旧模式 fine_truth 级联阈值扫描
+## 服务器 B 新模式 all-path 级联阈值扫描
+
+在仓库根目录运行 `bash multipath/tools/scripts/sweep_moment_server_b.sh direct 0` 或 `bash multipath/tools/scripts/sweep_moment_server_b.sh simplify 3`。第二个参数是物理 GPU。默认加载 20261209_202122 的 fine_truth/best.pt，后续可以追加 `--fine-stage fine_predicted`。脚本不创建 tmux。两条路线各自读取 coarse_selection.json，均按预测区域裁剪。simplify 使用同一预测简化图供 coarse 和 fine 使用。验证集、阈值、临时数据与目录规则同下节。
+
+新模式的 F1 匹配等效径标签。网络复增益对应 summary.csv 中 full_csi_nmse，联合 LS 对应 fitted_full_csi_nmse，两者均与完整原始干净 CSI 比较。best.json 分列 best_full_f1、best_full_nmse 和 best_fitted_full_nmse。与下节旧模式的 LS 列含义不同。
+
+## 旧模式 fine 级联阈值扫描
+
+默认使用 fine_truth。estimated 的 fine_predicted 扫描运行 `bash multipath/tools/scripts/sweep_pretrain_fine_truth_gpu1.sh --fine-stage fine_predicted`，权重和输出目录随阶段切换为 fine_predicted。原临时数据已清理时，自动寻找同索引的预训练数据，找不到则按原配置临时重建并核对索引。
 
 `tools/sweep_pretrain_fine_truth.py --run 原预训练目录` 在**验证集**固定 `coarse/best.pt`、`coarse_selection.json` 中的置信度和 NMS，以及 `fine_truth/best.pt`，扫描 fine 置信度。区域来自 coarse 实际预测，不使用真实簇区域。estimated 路线沿用该运行的 LOS 网络估计消除，最终另报告合并 LOS 的全路径指标。不会加载正在训练的 fine_predicted。
 

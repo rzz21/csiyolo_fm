@@ -120,6 +120,18 @@ class MomentModeTests(unittest.TestCase):
                 test=root/(name+'_test');test.mkdir();ia.managed_run=True;ia.run_dir=str(test)
                 with contextlib.redirect_stdout(io.StringIO()):run_inference(ia)
                 m=json.loads((test/'metrics.json').read_text());self.assertEqual(m['gain_source'],'network_real_imaginary');self.assertTrue(ia.fit_complex_gain);self.assertIsNotNone(m['mean_fitted_full_clean_csi_nmse'])
+                if source is None:
+                    import subprocess
+                    (out/'coarse_selection.json').write_text(json.dumps({'selected':{'conf':0.,'nms':ia.nms_distance}}))
+                    for stage in ['fine_truth','fine_predicted']:
+                        subprocess.run([sys.executable,'-m','multipath.tools.sweep_pretrain_fine_truth',
+                                        '--run',str(out),'--device','cpu','--fine-stage',stage,
+                                        '--thresholds','0','0.5','1'],check=True)
+                        folder=next((out/stage/'cascade_sweep').iterdir())
+                        sweep=json.loads((folder/'thr0.5/metrics.json').read_text())
+                        self.assertEqual(sweep['evaluation_scope'],'moment_equivalent_labels')
+                        self.assertEqual(len(json.loads((folder/'summary.json').read_text())),3)
+                        self.assertTrue((folder/'best.json').exists())
                 ia.inference_stage='coarse';ia.run_dir=str(root/(name+'_coarse_test'));Path(ia.run_dir).mkdir()
                 with contextlib.redirect_stdout(io.StringIO()):run_inference(ia)
                 cm=json.loads((Path(ia.run_dir)/'metrics.json').read_text());self.assertEqual(cm['evaluation_scope'],'cluster_regions');self.assertIsNone(cm['groups']['all']['amplitude_db_mae'])
