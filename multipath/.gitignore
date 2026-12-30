@@ -1,3 +1,22 @@
 outputs/
+!/outputs/
+/outputs/*
+!/outputs/train/
+/outputs/train/*
+!/outputs/train/deepmimov3_true_grid15/
+/outputs/train/deepmimov3_true_grid15/*
+!/outputs/train/deepmimov3_true_grid15/ula/
+/outputs/train/deepmimov3_true_grid15/ula/*
+!/outputs/train/deepmimov3_true_grid15/ula/cluster_direct_all-path_moment2_nmse_regions_parallel/
+# Publish inference weights, config and threshold sweeps only.
+/outputs/train/deepmimov3_true_grid15/ula/cluster_direct_all-path_moment2_nmse_regions_parallel/**
+!/outputs/train/deepmimov3_true_grid15/ula/cluster_direct_all-path_moment2_nmse_regions_parallel/**/
+!/outputs/train/deepmimov3_true_grid15/ula/cluster_direct_all-path_moment2_nmse_regions_parallel/*/run_args.json
+!/outputs/train/deepmimov3_true_grid15/ula/cluster_direct_all-path_moment2_nmse_regions_parallel/*/coarse_selection.json
+!/outputs/train/deepmimov3_true_grid15/ula/cluster_direct_all-path_moment2_nmse_regions_parallel/*/fine_sweep_results.md
+!/outputs/train/deepmimov3_true_grid15/ula/cluster_direct_all-path_moment2_nmse_regions_parallel/*/*/best.pt
+!/outputs/train/deepmimov3_true_grid15/ula/cluster_direct_all-path_moment2_nmse_regions_parallel/*/fine_*/cascade_sweep/*/*.json
+!/outputs/train/deepmimov3_true_grid15/ula/cluster_direct_all-path_moment2_nmse_regions_parallel/*/fine_*/cascade_sweep/*/summary.csv
+!/outputs/train/deepmimov3_true_grid15/ula/cluster_direct_all-path_moment2_nmse_regions_parallel/*/fine_*/cascade_sweep/*/thr*/metrics.json
 __pycache__/
 *.pyc
