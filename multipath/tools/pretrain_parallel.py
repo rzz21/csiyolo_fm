@@ -24,7 +24,13 @@ def worker(config,stage):
             # A previously interrupted preparation has no finished manifest.
             if Path(b.data_dir).exists():shutil.rmtree(b.data_dir)
             a.bandwidth_hz=b.bandwidth_hz;a.n_delay=b.n_delay;a.target_power_threshold_db=b.target_power_threshold_db;a.delay_window_policy=b.delay_window_policy
-            prepare_pretrain(a,b.data_dir,root/'data')
+            artifacts=Path(b.data_dir).parent if hasattr(b,'resume_index') else root/'data'
+            prepare_pretrain(a,b.data_dir,artifacts)
+        if hasattr(b,'resume_index'):
+            manifest=json.loads((Path(b.data_dir)/'manifest.json').read_text())
+            if manifest['index_sha256']!=b.resume_index:
+                raise ValueError('Rebuilt index differs from original run; training stopped before loading weights')
+            print('Rebuilt index matches original:',b.resume_index,flush=True)
         cfg=config_from_args(b);train=dataset_from_args(b,cfg,'train');val=dataset_from_args(b,cfg,'val',sample_num=b.val_sample_num)
         store=LabelStore(train,b);counts=Counter()
         for data in [train,val]:
@@ -153,6 +159,23 @@ def main():
         a=SimpleNamespace(**relocate(json.loads((out/'launch_args.json').read_text())))
         b=SimpleNamespace(**relocate(json.loads((out/'run_args.json').read_text())))
         flow=relocate(json.loads((out/'workflow.json').read_text()));temporary=Path(state['temporary_dir'])
+        if Path(b.run_dir).resolve()!=out or hasattr(b,'resume_index'):
+            if Path(b.run_dir).resolve()!=out:
+                parent=Path(cli.temp_root)
+                parent.mkdir(parents=True,exist_ok=True)
+                temporary=Path(tempfile.mkdtemp(prefix=out.name+'_',dir=parent))
+                state['temporary_dir']=str(temporary)
+                state['stages']['prepare']='pending'
+                b.resume_index=flow['data_index_sha256']
+                b.run_dir=str(out)
+                b.data_dir=str(temporary/'paths')
+                b.proposal_dir=str(temporary/'proposals')
+                b.cluster_label_dir=None
+                b.output_dir=str(cli.output_dir)
+            a.index_scenario_root=json.loads((out/'launch_args.json').read_text())['scenario_root']
+            a.scenario_root=str(cli.scenario_root)
+            a.temp_root=str(temporary.parent)
+            a.output_dir=b.output_dir
         changes=resume_options(cli,b,sys.argv[1:])
         if changes:
             state.setdefault('resume_options',[]).append(dict(time=time.time(),changes=changes))

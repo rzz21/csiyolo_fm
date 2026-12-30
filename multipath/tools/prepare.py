@@ -16,7 +16,7 @@ def parse_args():
     parser.add_argument('--bs', type=int, nargs='+', default=[1, 2, 3])
     parser.add_argument('--path-sector', choices=['front','all'], default='front')
     parser.add_argument('--shard-size', type=int, default=512)
-    parser.add_argument('--split-mode', choices=['spatial', 'random'], default='spatial', help='Contiguous UE regions or independently shuffled source channel records.')
+    parser.add_argument('--split-mode', choices=['spatial', 'random', 'ue-random'], default='spatial', help='Spatial regions, random channels, or random UEs grouped across BS.')
     parser.add_argument('--split-ratios', type=float, nargs=3, default=[.7, .15, .15], metavar=('TRAIN', 'VAL', 'TEST'), help='Positive ratios summing to 1; spatial mode uses UE-position quantiles.')
     parser.add_argument('--split-seed', type=int, default=42, help='Random channel partition seed; stored independently of training seed.')
     parser.add_argument('--split-gap-m', type=float, default=2.5, help='Buffer width around spatial split boundaries; ignored in random mode.')

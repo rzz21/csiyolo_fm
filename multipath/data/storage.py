@@ -12,8 +12,8 @@ from ..common import dump_json
 def assign_splits(metadata, mode='spatial', ratios=(.7, .15, .15), seed=42, gap_m=2.5):
     """Assign each source channel once; random mode deliberately does not group UEs."""
     ratios = np.asarray(ratios, dtype=float)
-    if mode not in ('spatial', 'random') or ratios.shape != (3,) or not np.isfinite(ratios).all() or np.any(ratios <= 0) or not np.isclose(ratios.sum(), 1., atol=1e-9, rtol=0):
-        raise ValueError('Expected spatial/random and three positive split ratios summing to 1')
+    if mode not in ('spatial', 'random', 'ue-random') or ratios.shape != (3,) or not np.isfinite(ratios).all() or np.any(ratios <= 0) or not np.isclose(ratios.sum(), 1., atol=1e-9, rtol=0):
+        raise ValueError('Expected spatial/random/ue-random and three positive split ratios summing to 1')
     if not np.isfinite(gap_m) or gap_m < 0 or seed < 0:
         raise ValueError('Gap and seed must be nonnegative and gap finite')
     ids = [m['id'] for m in metadata]
@@ -21,7 +21,20 @@ def assign_splits(metadata, mode='spatial', ratios=(.7, .15, .15), seed=42, gap_
         raise ValueError('Duplicate source channel IDs; cannot split safely')
     details = {'mode': mode, 'ratios': ratios.tolist(), 'seed': seed,
                'gap_m_effective': float(gap_m) if mode == 'spatial' else 0., 'regions': {}}
-    if mode == 'random':
+    if mode == 'ue-random':
+        rng = np.random.default_rng(seed)
+        for scenario in sorted({m['scenario'] for m in metadata}):
+            rows = [m for m in metadata if m['scenario'] == scenario]
+            users = sorted({m['user_id'] for m in rows})
+            order = rng.permutation(len(users))
+            a,b = int(len(users)*ratios[0]), int(len(users)*ratios[1])
+            mapping = {users[i]: 'train' if j<a else ('val' if j<a+b else 'test')
+                       for j,i in enumerate(order)}
+            for m in rows:
+                m['split'] = mapping[m['user_id']]
+            details['regions'][scenario] = dict(ue_counts=dict(Counter(mapping.values())))
+        details['unit'] = 'UE ID within scenario, grouped across BS and polarizations'
+    elif mode == 'random':
         # Stable source ordering makes assignments independent of input traversal order.
         rows = sorted(metadata, key=lambda m: m['id'])
         order = np.random.default_rng(seed).permutation(len(rows))

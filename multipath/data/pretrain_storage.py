@@ -25,6 +25,10 @@ def prepare_pretrain(args, output, artifacts):
             if not np.isclose(carrier[scenario],3.5e9,rtol=1e-5):raise ValueError(f'{scenario}: carrier {carrier[scenario]} differs from requested 3.5 GHz')
             c=Counter(selected_grid_users=len(ids));print(f'Preparing {scenario}: BS{bs}, {len(ids)} true-grid users',flush=True)
             for item in iter_true_grid(args.scenario_root,scenario):
+                # Source is provenance in the hashed index, never the path used to load rays.
+                if getattr(args,'index_scenario_root',None):
+                    rel=Path(item['source']).relative_to(Path(args.scenario_root).resolve())
+                    item['source']=str(Path(args.index_scenario_root)/rel)
                 c['source_channels']+=1;raw=item['raw']
                 if not len(raw):c['empty_channels']+=1;continue
                 c['nonempty_channels']+=1;c['raw_paths']+=len(raw)
